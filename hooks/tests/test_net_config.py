@@ -390,6 +390,33 @@ class TestNetworkEnv:
         assert "topsecret" not in down.describe() and "topsecret" not in up.describe()
 
 
+class TestUsableNetworkEnv:
+    @pytest.fixture
+    def path(self, tmp_path):
+        p = tmp_path / "network.env"
+        p.write_text("HTTPS_PROXY=http://proxy.corp:8080\nNO_PROXY=.corp\n")
+        return str(p)
+
+    def test_reachable_proxy(self, path):
+        dialed = []
+        got = net_config.usable_network_env(
+            {}, path, dial=lambda h, p: dialed.append((h, p)) or True
+        )
+        assert got == {"HTTPS_PROXY": "http://proxy.corp:8080", "NO_PROXY": ".corp"}
+        assert dialed == [("proxy.corp", 8080)]
+
+    def test_unreachable_proxy(self, path):
+        assert net_config.usable_network_env({}, path, dial=lambda h, p: False) == {}
+
+    def test_environment_proxy_wins(self, path):
+        env = {"https_proxy": "http://other:1"}
+        assert net_config.usable_network_env(env, path, dial=lambda h, p: True) == {}
+
+    def test_no_file(self, tmp_path):
+        missing = str(tmp_path / "none")
+        assert net_config.usable_network_env({}, missing, dial=lambda h, p: True) == {}
+
+
 class TestNetworkEnvParsing:
     def test_quotes_bom_crlf_and_case(self, tmp_path):
         path = tmp_path / "network.env"

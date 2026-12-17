@@ -259,7 +259,9 @@ armis-cli's enterprise setup script; `KEY=VALUE` lines, only `HTTPS_PROXY`,
 connection to it succeeds within 1.5 seconds. Otherwise the server carries on
 as if the file were absent, so a laptop away from the office network keeps
 working. Before a scan the server checks again, at most every 30 seconds, and
-switches when the proxy appears or disappears. armis-cli reads the same file.
+switches when the proxy appears or disappears. When `run.sh` has to rebuild
+the server's virtual environment, `pip` uses the file's proxy on the same
+terms. armis-cli reads the same file.
 
 Without that file, the static system proxy (Windows Internet Options registry,
 macOS System Settings) is used, honoring `NO_PROXY` and the OS bypass list.

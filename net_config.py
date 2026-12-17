@@ -370,6 +370,26 @@ def _dial(host: str, port: int) -> bool:
         return False
 
 
+def usable_network_env(
+    environ: MutableMapping[str, str] | None = None,
+    network_env_path: str | None = None,
+    dial: Callable[[str, int], bool] = _dial,
+) -> dict[str, str]:
+    """Return the network file's variables if its proxy is the one to use now.
+
+    That is when the environment sets no proxy and the file's proxy can be
+    reached; otherwise ``{}``.
+    """
+    env = os.environ if environ is None else environ
+    if any(env.get(v) for v in PROXY_ENV_VARS):
+        return {}
+    file_vars = read_network_env(network_env_path or default_network_env_path())
+    address = proxy_address(file_vars.get("HTTPS_PROXY") or file_vars.get("HTTP_PROXY") or "")
+    if address is None or not dial(*address):
+        return {}
+    return file_vars
+
+
 @dataclass
 class _NetworkEnv:
     """The network file's proxy and what was last chosen from it."""
@@ -457,3 +477,9 @@ def refresh_proxy(force: bool = False) -> ProxyChoice | None:
         state.select(reachable)
         logger.info("Network changed: proxy %s -> %s", before, state.choice.describe())
         return state.choice
+
+
+if __name__ == "__main__":
+    # run.sh exports these before a venv rebuild, whose pip install needs the proxy.
+    for key, value in usable_network_env().items():
+        print(f"{key}={value}")

@@ -60,6 +60,13 @@ if [ "$NEEDS_INSTALL" -eq 1 ]; then
     # directory with a different Python grafts a second lib/pythonX.Y tree while leaving
     # bin/python (or Scripts/python.exe) pointing at the original, causing
     # ModuleNotFoundError at runtime.
+    while IFS='=' read -r NET_KEY NET_VALUE; do
+        case "$NET_KEY" in
+            HTTPS_PROXY | HTTP_PROXY | NO_PROXY) export "$NET_KEY=$NET_VALUE" ;;
+        esac
+    done <<EOF
+$("$PYTHON_BIN" $PYTHON_ARGS -I "$PLUGIN_DIR/net_config.py" 2>/dev/null)
+EOF
     rm -rf "$VENV_DIR"
     "$PYTHON_BIN" $PYTHON_ARGS -m venv "$VENV_DIR" || { echo "ERROR: $PYTHON_BIN $PYTHON_ARGS -m venv failed." >&2; exit 1; }
     VENV_PIP="$(venv_pip)"
