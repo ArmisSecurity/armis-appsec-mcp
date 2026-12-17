@@ -14,7 +14,6 @@ from __future__ import annotations
 import logging
 import os
 import sys
-import threading
 
 from device_auth import (
     DEFAULT_DEVICE_CLIENT_ID,
@@ -23,6 +22,7 @@ from device_auth import (
     OAuthError,
     open_browser,
 )
+from single_flight import SingleFlight
 from token_cache import StoredToken, TokenStore
 
 logger = logging.getLogger("appsec-mcp")
@@ -44,9 +44,14 @@ class SharedCacheAuth:
     Fail-closed: a terminal failure raises ``RuntimeError`` (can't scan without
     auth), matching the fail-open/closed policy table in CLAUDE.md.
 
-    State is guarded by a re-entrant lock: a timed-out scan leaves its worker
-    thread running, so a retry can overlap with it. A retry arriving during a
-    browser sign-in waits for it and then reuses the resulting token.
+    Thread-safe: concurrent ``get_header`` calls are coalesced into a single
+    resolution by ``single_flight.SingleFlight``. Steps 3 and 4 are the reason
+    it matters -- the refresh grant is rotated, so a second thread replaying
+    the same refresh token is reuse and the server revokes the whole token
+    family; and two threads with an empty cache each start their own RFC 8628
+    flow, so the developer gets N browser prompts with N codes for one scan.
+    A retry arriving during a browser sign-in (e.g. after a scan timed out but
+    left its worker thread polling) waits for it and then reuses the token.
     """
 
     def __init__(self, issuer: str, store: TokenStore | None = None):
@@ -57,19 +62,32 @@ class SharedCacheAuth:
         # surface the URL/code in the chat instead of only on stderr.
         self.pending_signin: str = ""
         self._token: StoredToken | None = None
+        # Coalesces concurrent resolutions and guards _token / _rejected.
+        self._flight = SingleFlight()
         # Access tokens the server rejected (401). A token can be unexpired
         # locally yet killed server-side (session revoked/logged out), so we
         # must not keep handing it back from the in-memory or on-disk cache.
         self._rejected: set[str] = set()
-        self._lock = threading.RLock()
 
     # ------------------------------------------------------------------
     # Token lifecycle
     # ------------------------------------------------------------------
     def get_header(self) -> str:
-        """Return 'Bearer <token>', resolving/refreshing/logging-in as needed."""
-        with self._lock:
+        """Return 'Bearer <token>', resolving/refreshing/logging-in as needed.
+
+        Concurrent callers share one resolution, and one failure -- see
+        ``single_flight.SingleFlight``.
+        """
+
+        def in_memory() -> str | None:
+            if self._usable(self._token):
+                return f"Bearer {self._token.access_token}"  # type: ignore[union-attr]
+            return None
+
+        def resolve_once() -> str:
             return f"Bearer {self._ensure_access_token()}"
+
+        return self._flight.run(in_memory, resolve_once)
 
     def invalidate(self, header: str = "") -> None:
         """Mark the last-issued access token as bad so the next call re-auths.
@@ -83,19 +101,23 @@ class SharedCacheAuth:
         ``header`` is the one the server rejected. If the current token has
         since changed (a late 401 from an abandoned scan), nothing is dropped.
         """
-        with self._lock:
+        with self._flight.lock:
             current = self._token.access_token if self._token is not None else ""
             if header and header != f"Bearer {current}":
                 return
             if current:
                 self._rejected.add(current)
             self._token = None
+        # A 401 is new information: let the next caller attempt again rather
+        # than inherit the previous attempt's error.
+        self._flight.clear_error()
 
     def _usable(self, token: StoredToken | None) -> bool:
         """True when ``token`` is present, unexpired, and not server-rejected."""
         return token is not None and token.is_valid() and token.access_token not in self._rejected
 
     def _ensure_access_token(self) -> str:
+        """Resolve a usable access token. Runs single-flighted (see ``get_header``)."""
         # 1. In-memory token still valid (and not rejected).
         if self._usable(self._token):
             return self._token.access_token  # type: ignore[union-attr]
@@ -215,7 +237,8 @@ class SharedCacheAuth:
     # ------------------------------------------------------------------
     def status(self) -> str:
         """Human-readable, token-free status label."""
-        token = self._token or self._store.load(self._issuer)
+        with self._flight.lock:
+            token = self._token or self._store.load(self._issuer)
         if token is None or not token.access_token:
             return "shared cache: not signed in"
         remaining = token.seconds_remaining()
