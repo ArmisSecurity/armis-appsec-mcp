@@ -16,6 +16,7 @@ from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv(os.path.join(_plugin_dir, ".env"))
 
+import api_host  # noqa: E402
 from auth import init_auth  # noqa: E402
 from hash_utils import compute_staged_hash  # noqa: E402
 from net_config import configure_ca_trust, configure_proxy  # noqa: E402
@@ -29,7 +30,6 @@ from scan_gate import (  # noqa: E402
     write_or_clear_scan_pass,
 )
 from scanner_core import (  # noqa: E402
-    APPSEC_API_URL,
     build_diff_line_map,
     call_appsec_api,
     format_findings,
@@ -50,9 +50,14 @@ from suppression import (  # noqa: E402
 def main() -> None:
     # Same OS CA store / system proxy handling as the MCP server (net_config).
     configure_ca_trust()
-    configure_proxy(APPSEC_API_URL)
     try:
-        init_auth(APPSEC_API_URL)
+        target = api_host.current_target()
+    except api_host.RegionConfigError as e:
+        print(f"appsec: {e}", file=sys.stderr)
+        sys.exit(0)  # fail-open, like an auth failure
+    configure_proxy(target.url, also_hosts=() if target.pinned else api_host.REGIONAL_API_URLS)
+    try:
+        init_auth()
     except RuntimeError as e:
         print(f"appsec: auth failed — {e}", file=sys.stderr)
         sys.exit(0)  # fail-open

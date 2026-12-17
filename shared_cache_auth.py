@@ -15,12 +15,15 @@ import logging
 import os
 import sys
 import threading
+from collections.abc import Sequence
 
+import api_host
 from device_auth import (
     DEFAULT_DEVICE_CLIENT_ID,
     DeviceAuthorization,
     DeviceClient,
     OAuthError,
+    jwt_claim,
     open_browser,
 )
 from token_cache import StoredToken, TokenStore
@@ -47,10 +50,22 @@ class SharedCacheAuth:
     State is guarded by a re-entrant lock: a timed-out scan leaves its worker
     thread running, so a retry can overlap with it. A retry arriving during a
     browser sign-in waits for it and then reuses the resulting token.
+
+    ``fallback_issuers`` widens step 2 to several regional issuers when no host
+    is configured: the first scan picks one session (see ``_choose_issuer``)
+    and every later refresh, device login and scan stays on that issuer. With
+    no session anywhere, the device flow runs against ``issuer``.
     """
 
-    def __init__(self, issuer: str, store: TokenStore | None = None):
+    def __init__(
+        self,
+        issuer: str,
+        store: TokenStore | None = None,
+        fallback_issuers: Sequence[str] = (),
+    ):
         self._issuer = issuer
+        self._candidates = tuple(dict.fromkeys([issuer, *fallback_issuers]))
+        self._issuer_chosen = len(self._candidates) == 1
         self._store = store if store is not None else TokenStore()
         self._device = DeviceClient(issuer)
         # Set while a browser sign-in is waiting on the user, so the server can
@@ -69,7 +84,9 @@ class SharedCacheAuth:
     def get_header(self) -> str:
         """Return 'Bearer <token>', resolving/refreshing/logging-in as needed."""
         with self._lock:
-            return f"Bearer {self._ensure_access_token()}"
+            access_token = self._ensure_access_token()
+            self._note_routing()
+            return f"Bearer {access_token}"
 
     def invalidate(self, header: str = "") -> None:
         """Mark the last-issued access token as bad so the next call re-auths.
@@ -101,7 +118,7 @@ class SharedCacheAuth:
             return self._token.access_token  # type: ignore[union-attr]
 
         # 2. Load from the shared cache.
-        cached = self._store.load(self._issuer)
+        cached = self._load_cached()
         if self._usable(cached):
             self._token = cached
             return cached.access_token  # type: ignore[union-attr]
@@ -116,6 +133,69 @@ class SharedCacheAuth:
         # 4. Nothing usable -- run the interactive device flow.
         logged_in = self._device_login()
         return logged_in.access_token
+
+    def _resumable(self, token: StoredToken | None) -> bool:
+        return token is not None and (self._usable(token) or bool(token.refresh_token))
+
+    def _find_session(self) -> tuple[str, StoredToken | None, str]:
+        """``(issuer, session, why it was picked)``; the reason is '' with no choice made."""
+        if self._issuer_chosen:
+            return self._issuer, self._store.load(self._issuer), ""
+        sessions: dict[str, StoredToken] = {}
+        for issuer in self._candidates:
+            token = self._store.load(issuer)
+            if token is not None and self._resumable(token):
+                sessions[issuer] = token
+        if not sessions:
+            return self._issuer, None, ""
+        if len(sessions) == 1:
+            issuer = next(iter(sessions))
+            return issuer, sessions[issuer], ""
+        issuer, reason = self._choose_issuer(sessions)
+        return issuer, sessions[issuer], reason
+
+    def _load_cached(self) -> StoredToken | None:
+        issuer, token, reason = self._find_session()
+        if token is None:
+            return None
+        if reason:
+            logger.info(
+                "Signed-in sessions found for %s; using %s because %s.",
+                ", ".join(self._candidates),
+                issuer,
+                reason,
+            )
+        self._use_issuer(issuer)
+        return token
+
+    def _choose_issuer(self, sessions: dict[str, StoredToken]) -> tuple[str, str]:
+        """Pick one of several regional sessions; return it and the reason.
+
+        Prefer a session whose token region maps to its own issuer's host (a
+        session saved under one region's issuer but issued for another is
+        stale or misfiled); among equals, the most recently issued; then the
+        primary issuer.
+        """
+        consistent = [i for i, tok in sessions.items() if _region_matches_issuer(tok, i)]
+        if len(consistent) == 1:
+            return consistent[0], "its token region matches its issuer"
+        pool = consistent or list(sessions)
+        newest = max(pool, key=lambda i: (_issued_at(sessions[i]), -self._candidates.index(i)))
+        return newest, "it was issued most recently"
+
+    def _use_issuer(self, issuer: str) -> None:
+        if issuer != self._issuer:
+            self._issuer = issuer
+            self._device = DeviceClient(issuer)
+        self._issuer_chosen = True
+
+    def _note_routing(self) -> None:
+        """Point scans at the chosen session's host, then at its token's region."""
+        if len(self._candidates) > 1:
+            api_host.note_session_url(f"{self._issuer}/api/v1")
+        token = self._token
+        if token is not None:
+            api_host.note_token_region(_token_region(token))
 
     def _refresh(self, source: StoredToken) -> StoredToken | None:
         """Refresh via the rotated-refresh grant; persist the new pair.
@@ -180,6 +260,7 @@ class SharedCacheAuth:
             token.issuer = token.issuer or self._issuer
             self._token = token
             self._persist(token)
+            self._issuer_chosen = True
         except OAuthError as e:
             raise RuntimeError(f"Armis sign-in did not complete: {e}") from e
         finally:
@@ -215,7 +296,7 @@ class SharedCacheAuth:
     # ------------------------------------------------------------------
     def status(self) -> str:
         """Human-readable, token-free status label."""
-        token = self._token or self._store.load(self._issuer)
+        token = self._token or self._find_session()[1]
         if token is None or not token.access_token:
             return "shared cache: not signed in"
         remaining = token.seconds_remaining()
@@ -224,3 +305,22 @@ class SharedCacheAuth:
                 return "shared cache: access token expired (will refresh)"
             return "shared cache: expired"
         return f"shared cache: valid, expires in {int(remaining / 60)}m"
+
+
+def _token_region(token: StoredToken) -> str:
+    """The access token's JWT ``region`` claim, else the region stored with it."""
+    region = jwt_claim(token.access_token, "region")
+    return region if isinstance(region, str) and region else token.region
+
+
+def _issued_at(token: StoredToken) -> float:
+    """JWT ``iat``, else the expiry (a later expiry means a later issue), else 0."""
+    iat = jwt_claim(token.access_token, "iat")
+    if isinstance(iat, int | float):
+        return float(iat)
+    return token.expires_at.timestamp() if token.expires_at is not None else 0.0
+
+
+def _region_matches_issuer(token: StoredToken, issuer: str) -> bool:
+    url = api_host.regional_api_url(_token_region(token))
+    return url is not None and url == f"{issuer.rstrip('/')}/api/v1"

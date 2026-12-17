@@ -209,3 +209,24 @@ def run_hook_raw(tmp_path):
         return result
 
     return _run
+
+
+_PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_api_host(monkeypatch):
+    """Start every test with no host configuration and nothing discovered.
+
+    The developer's shell may set these, and a token region recorded by one test
+    would otherwise route the next test's scans.
+    """
+    for var in ("APPSEC_API_URL", "APPSEC_ENV", "ARMIS_REGION"):
+        monkeypatch.delenv(var, raising=False)
+    if _PLUGIN_DIR not in sys.path:
+        sys.path.insert(0, _PLUGIN_DIR)
+    import api_host
+
+    api_host.reset()
+    yield
+    api_host.reset()

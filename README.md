@@ -217,8 +217,9 @@ If HIGH/CRITICAL findings are found, the assistant will attempt to fix them. If 
 |---------------------|---------|-------------|
 | `ARMIS_CLIENT_ID` | (required) | Client ID for authentication |
 | `ARMIS_CLIENT_SECRET` | (required) | Client secret for authentication |
+| `ARMIS_REGION` | (auto) | Your tenant's region: `us1`, `eu1` or `au1` (case-insensitive). Unset, scans follow the region in your token. Any other value makes scans fail with an error |
 | `APPSEC_ENV` | `prod` | `dev` or `prod` — selects API endpoint |
-| `APPSEC_API_URL` | (auto) | Override the API base URL |
+| `APPSEC_API_URL` | (auto) | Override the API base URL (wins over `ARMIS_REGION` and the token's region) |
 | `APPSEC_SCAN_TIMEOUT` | `180` | Seconds one scan may take (auth + API) before it fails with the step that stalled |
 | `APPSEC_MAX_CONCURRENT_SCANS` | `3` | Scan requests in flight at once (1–16); extra scans wait. Rate-limit (429) and 5xx responses are retried with backoff |
 | `APPSEC_DEBUG` | (unset) | Set to any value to enable debug logging |
@@ -226,6 +227,15 @@ If HIGH/CRITICAL findings are found, the assistant will attempt to fix them. If 
 | `APPSEC_HOOK_STRICT` | (unset) | Set to `1` for fail-closed git hook |
 | `SSL_CERT_FILE` / `SSL_CERT_DIR` / `REQUESTS_CA_BUNDLE` | (unset) | Explicit CA bundle; overrides the OS certificate store |
 | `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | (unset) | Explicit proxy config; overrides the OS proxy settings |
+
+### Regions
+
+Scans must reach the host of your tenant's region (`eu1` →
+`eu.moose.armis.com`, `us1`/`au1` → `moose.armis.com`); another region's host
+rejects the token with HTTP 401. Without `ARMIS_REGION` the plugin reads the
+region from the token it gets and sends scans there. With SSO it looks for an
+`armis-cli auth login` session under both regional hosts. `debug_config` shows
+the URL in use and what chose it.
 
 ### Where credentials must live
 

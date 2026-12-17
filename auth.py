@@ -27,11 +27,12 @@ import logging
 import os
 import threading
 import time
-import urllib.parse
 from email.utils import parsedate_to_datetime
 
 import httpx
 
+import api_host
+from device_auth import jwt_claim
 from shared_cache_auth import SharedCacheAuth
 from token_cache import issuer_from_api_url
 
@@ -50,8 +51,6 @@ logger = logging.getLogger("appsec-mcp")
 # Refresh when less than 5 minutes remain (matches armis-cli)
 _REFRESH_BUFFER_SECONDS = 300
 _CLOCK_SKEW_WARN_SECONDS = 60
-
-_LOCALHOST_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 def _warn_clock_skew(response: httpx.Response) -> None:
@@ -85,7 +84,8 @@ class JWTAuth:
     running, so a retry can overlap with it.
     """
 
-    def __init__(self, api_url: str, client_id: str):
+    def __init__(self, api_url: str | None, client_id: str):
+        # None: resolve the host from the environment on every exchange.
         self._api_url = api_url
         self._client_id = client_id
         self._token: str | None = None
@@ -97,12 +97,18 @@ class JWTAuth:
     # ------------------------------------------------------------------
 
     def exchange(self) -> None:
-        """Exchange client credentials for a new JWT token."""
-        url = f"{self._api_url.rstrip('/')}/auth/token"
+        """Exchange client credentials for a new JWT token.
 
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme != "https" and parsed.hostname not in _LOCALHOST_HOSTS:
-            raise RuntimeError("APPSEC_API_URL must use HTTPS (except localhost).")
+        Always against the configured host, never the one a previous token
+        revealed: any region's ``/auth/token`` discovers the tenant's region and
+        issues a token for it (same as armis-cli).
+        """
+        if self._api_url:
+            target = api_host.ApiTarget(self._api_url, api_host.SOURCE_OVERRIDE)
+        else:
+            target = api_host.configured_target()
+        url = f"{target.url.rstrip('/')}/auth/token"
+        api_host.require_https(url)
 
         # CWE-522: Secret is read from env on each call (not cached in memory).
         # This is the standard OAuth2 client_credentials flow:
@@ -119,7 +125,7 @@ class JWTAuth:
                 json={
                     "client_id": self._client_id,
                     "client_secret": client_secret,
-                    "region": None,
+                    "region": target.region or None,
                 },
                 timeout=30.0,
             )
@@ -152,6 +158,9 @@ class JWTAuth:
             raise RuntimeError(f"Authentication failed: invalid JWT payload ({e})") from e
         logger.info("JWT token obtained, expires at %.0f", self._expires_at)
         self._log_token_lifetime()
+        claim = jwt_claim(self._token, "region")
+        region = claim if isinstance(claim, str) and claim else data.get("region")
+        api_host.note_token_region(region if isinstance(region, str) else "")
 
     def _log_token_lifetime(self) -> None:
         """Warn when the token's remaining life is under the refresh buffer.
@@ -254,7 +263,18 @@ def _sso_requested() -> bool:
     return os.environ.get("ARMIS_DEFAULT_AUTH_METHOD", "").strip().lower() == "sso"
 
 
-def init_auth(api_url: str) -> None:
+def _shared_cache_auth(api_url: str | None) -> SharedCacheAuth:
+    """SSO provider for the configured host; both regional issuers when unpinned."""
+    if api_url:
+        return SharedCacheAuth(issuer_from_api_url(api_url))
+    target = api_host.configured_target()
+    if target.pinned:
+        return SharedCacheAuth(issuer_from_api_url(target.url))
+    primary, *others = (issuer_from_api_url(url) for url in api_host.REGIONAL_API_URLS)
+    return SharedCacheAuth(primary, fallback_issuers=others)
+
+
+def init_auth(api_url: str | None = None) -> None:
     """Resolve the auth provider from the environment.  Call once at startup.
 
     Priority (see module docstring):
@@ -269,13 +289,15 @@ def init_auth(api_url: str) -> None:
     ``SharedCacheAuth`` is constructed lazily (no disk/network here -- it reuses
     a cached token silently, refreshes it, or runs the browser device flow only
     on the first scan that actually needs auth).
+
+    ``api_url`` pins the host; ``None`` resolves it through ``api_host``.
     """
     global _auth
 
     # Explicit SSO opt-in wins over everything: the only credential path is the
     # shared cache / Device Auth (matches armis-cli ARMIS_DEFAULT_AUTH_METHOD=SSO).
     if _sso_requested():
-        _auth = SharedCacheAuth(issuer_from_api_url(api_url))
+        _auth = _shared_cache_auth(api_url)
         return
 
     client_id = os.environ.get("ARMIS_CLIENT_ID", "")
@@ -290,7 +312,7 @@ def init_auth(api_url: str) -> None:
         raise RuntimeError("ARMIS_CLIENT_ID is not set (ARMIS_CLIENT_SECRET is set).")
 
     # No client credentials -> shared cache / Device Auth fallback.
-    _auth = SharedCacheAuth(issuer_from_api_url(api_url))
+    _auth = _shared_cache_auth(api_url)
 
 
 def get_auth_header() -> str:

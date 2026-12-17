@@ -70,7 +70,7 @@ def _run_scan_staged(tmp_path, mock_response=None, mock_auth_error=None, env_ove
         mock_auth_error = {repr(mock_auth_error)}
         mock_response = {repr(mock_response)}
 
-        def fake_init_auth(api_url):
+        def fake_init_auth(api_url=None):
             if mock_auth_error:
                 raise RuntimeError(mock_auth_error)
 
@@ -106,6 +106,7 @@ def _run_scan_staged(tmp_path, mock_response=None, mock_auth_error=None, env_ove
     env["ARMIS_CLIENT_SECRET"] = "test-secret"
     env.pop("APPSEC_API_URL", None)
     env.pop("APPSEC_ENV", None)
+    env.pop("ARMIS_REGION", None)
     if env_override:
         env.update(env_override)
 
@@ -269,7 +270,7 @@ class TestFailOpen:
             import auth
             import scanner_core
 
-            def fake_init_auth(api_url):
+            def fake_init_auth(api_url=None):
                 pass
 
             def fake_call_appsec_api(code):
