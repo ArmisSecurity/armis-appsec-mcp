@@ -209,3 +209,16 @@ def run_hook_raw(tmp_path):
         return result
 
     return _run
+
+
+@pytest.fixture(autouse=True)
+def _no_network_env(monkeypatch, tmp_path_factory):
+    """Keep the developer's ~/.armis/network.env out of every test."""
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    import net_config
+
+    missing = str(tmp_path_factory.getbasetemp() / "no-network.env")
+    monkeypatch.setattr(net_config, "default_network_env_path", lambda: missing)
+    monkeypatch.setattr(net_config, "_network_env", None)

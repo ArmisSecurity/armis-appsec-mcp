@@ -253,10 +253,18 @@ via `truststore`, so TLS-inspecting proxies such as Zscaler or Netskope work
 without extra setup. CA precedence: `SSL_CERT_FILE` > `SSL_CERT_DIR` >
 `REQUESTS_CA_BUNDLE` > OS store > certifi (used if truststore is unavailable).
 
-With no proxy env vars set, the static system proxy (Windows Internet Options
-registry, macOS System Settings) is used, honoring `NO_PROXY` and the OS bypass
-list. PAC/WPAD auto-config scripts are not evaluated; on such networks set
-`HTTPS_PROXY` explicitly.
+With no proxy env vars set, the server reads `~/.armis/network.env` (written by
+armis-cli's enterprise setup script; `KEY=VALUE` lines, only `HTTPS_PROXY`,
+`HTTP_PROXY` and `NO_PROXY` are read). Its proxy is used only if a TCP
+connection to it succeeds within 1.5 seconds. Otherwise the server carries on
+as if the file were absent, so a laptop away from the office network keeps
+working. Before a scan the server checks again, at most every 30 seconds, and
+switches when the proxy appears or disappears. armis-cli reads the same file.
+
+Without that file, the static system proxy (Windows Internet Options registry,
+macOS System Settings) is used, honoring `NO_PROXY` and the OS bypass list.
+PAC/WPAD auto-config scripts are not evaluated; on such networks set
+`HTTPS_PROXY` explicitly, or put it in `~/.armis/network.env`.
 
 ### Logs
 

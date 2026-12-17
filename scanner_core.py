@@ -20,6 +20,7 @@ from contextvars import ContextVar
 import httpx
 
 from auth import get_auth_header, invalidate_auth
+from net_config import refresh_proxy
 
 logger = logging.getLogger("appsec-mcp")
 
@@ -131,6 +132,7 @@ def call_appsec_api(code: str) -> str:
     if parsed.scheme != "https" and parsed.hostname not in _LOCALHOST_HOSTS:
         raise RuntimeError("APPSEC_API_URL must use HTTPS (except localhost).")
 
+    refresh_proxy()
     reauthed = False
     transient_retries = 0
     attempt = 0
