@@ -25,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 
+from moose_http import user_agent
 from token_cache import StoredToken
 
 logger = logging.getLogger("appsec-mcp")
@@ -303,7 +304,7 @@ class DeviceClient:
             response = httpx.post(
                 url,
                 data=form,
-                headers={"Accept": "application/json"},
+                headers={"Accept": "application/json", "User-Agent": user_agent()},
                 timeout=30.0,
                 follow_redirects=False,
             )
