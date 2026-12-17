@@ -20,6 +20,7 @@ from contextvars import ContextVar
 import httpx
 
 from auth import get_auth_header, invalidate_auth
+from moose_http import error_detail, retry_after, user_agent
 
 logger = logging.getLogger("appsec-mcp")
 
@@ -114,6 +115,32 @@ def _enter_stage(name: str) -> None:
         stage.set(name)
 
 
+class ScanAPIError(RuntimeError):
+    """The scan API refused the request; the message is written for the agent."""
+
+    def __init__(self, message: str, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _scan_error(response: httpx.Response, url: str) -> ScanAPIError:
+    status = response.status_code
+    detail = error_detail(response)
+    if status == 401:
+        message = (
+            f"Scan API {url} rejected the token after re-authenticating ({detail}). "
+            "The tenant may live in another region; check APPSEC_API_URL."
+        )
+    else:
+        wait = retry_after(response)
+        when = f"retry after {wait}s" if wait else "wait a minute before retrying"
+        message = (
+            f"Scan API {url} is rate limiting this client ({detail}) after "
+            f"{_MAX_TRANSIENT_RETRIES} retries; {when}."
+        )
+    return ScanAPIError(message, status)
+
+
 def call_appsec_api(code: str) -> str:
     """Send code to the AppSec scanning API and return raw LLM response.
 
@@ -123,7 +150,8 @@ def call_appsec_api(code: str) -> str:
     or device login) rather than fail the scan. A second 401 propagates.
 
     HTTP 429/502/503/504 are retried up to ``_MAX_TRANSIENT_RETRIES`` times with
-    backoff, and concurrent calls are capped by ``_SCAN_SLOTS``.
+    backoff, and concurrent calls are capped by ``_SCAN_SLOTS``. A final 401 or
+    429 raises ``ScanAPIError`` carrying the server's detail and trace id.
     """
     url = f"{APPSEC_API_URL.rstrip('/')}/scan/fast"
 
@@ -149,7 +177,7 @@ def call_appsec_api(code: str) -> str:
             response = httpx.post(
                 url,
                 json={"code": code, "mode": SCAN_MODE},
-                headers={"Authorization": auth_header},
+                headers={"Authorization": auth_header, "User-Agent": user_agent()},
                 timeout=httpx.Timeout(_SCAN_READ_TIMEOUT, connect=_CONNECT_TIMEOUT),
             )
         logger.info(
@@ -175,6 +203,8 @@ def call_appsec_api(code: str) -> str:
             _enter_stage(f"backing off {delay:.0f}s after HTTP {response.status_code}")
             time.sleep(delay)
             continue
+        if response.status_code in (401, 429):
+            raise _scan_error(response, url)
         response.raise_for_status()
         return response.json()["raw_response"]
 

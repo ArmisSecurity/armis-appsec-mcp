@@ -496,8 +496,9 @@ class TestURLValidation:
 # ---------------------------------------------------------------------------
 class TestCallAppsecApiHappyPath:
     def test_sends_correct_payload_and_returns_raw_response(self):
-        """Verify: URL, auth header, timeout, payload, and return value."""
+        """Verify: URL, auth header, user agent, timeout, payload, and return value."""
         import scanner_core
+        from moose_http import plugin_version
 
         original_url = scanner_core.APPSEC_API_URL
         try:
@@ -517,7 +518,10 @@ class TestCallAppsecApiHappyPath:
                 "code": "print('hello')",
                 "mode": "fast",
             }
-            assert call_args.kwargs["headers"] == {"Authorization": "Bearer test-token"}
+            assert call_args.kwargs["headers"] == {
+                "Authorization": "Bearer test-token",
+                "User-Agent": f"armis-appsec-mcp/{plugin_version()}",
+            }
             timeout = call_args.kwargs["timeout"]
             assert (timeout.connect, timeout.read) == (60.0, 120.0)
             assert "scan/fast" in call_args.args[0]
@@ -579,9 +583,10 @@ class TestCallAppsecApi401Retry:
                     "scanner_core.httpx.post", side_effect=[self._resp(401), second]
                 ) as mock_post,
             ):
-                with pytest.raises(httpx.HTTPStatusError):
+                with pytest.raises(scanner_core.ScanAPIError) as exc_info:
                     scanner_core.call_appsec_api("code")
 
+            assert exc_info.value.status_code == 401
             assert mock_post.call_count == 2  # one retry, no infinite loop
             mock_invalidate.assert_called_once()
 
@@ -631,7 +636,7 @@ class TestCallAppsecApiTransientRetry:
         ):
             try:
                 result = scanner_core.call_appsec_api("code")
-            except httpx.HTTPStatusError:
+            except (httpx.HTTPStatusError, scanner_core.ScanAPIError):
                 result = None
         return result, mock_post, mock_sleep
 
@@ -647,7 +652,7 @@ class TestCallAppsecApiTransientRetry:
 
     def test_gives_up_after_max_retries(self):
         result, post, _ = self._call([self._resp(429)] * 4)
-        assert result is None  # HTTPStatusError propagated
+        assert result is None  # ScanAPIError propagated
         assert post.call_count == 4  # first try + 3 retries
 
     def test_nan_retry_after_falls_back_to_backoff(self):
@@ -681,6 +686,16 @@ class TestCallAppsecApiTransientRetry:
         assert result is None
         assert post.call_count == 1
         sleep.assert_not_called()
+
+    def test_server_error_still_raises_http_status_error(self):
+        import scanner_core
+
+        with (
+            patch("scanner_core.get_auth_header", return_value="Bearer t"),
+            patch("scanner_core.httpx.post", return_value=self._resp(500)),
+        ):
+            with pytest.raises(httpx.HTTPStatusError):
+                scanner_core.call_appsec_api("code")
 
     def test_scan_slots_cap_concurrency(self):
         import threading
