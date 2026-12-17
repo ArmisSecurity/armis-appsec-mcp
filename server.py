@@ -47,7 +47,7 @@ from hash_utils import (
     compute_staged_hash,
     resolve_scan_pass_path,
 )
-from net_config import configure_ca_trust, configure_proxy
+from net_config import configure_ca_trust, configure_proxy, refresh_proxy
 from scan_gate import (
     DIFF_CONTEXT_LINES,
     DIFF_FILTER_ARGS,
@@ -697,6 +697,9 @@ def get_debug_config() -> str:
     )
     lines.append(_hook_python_report())
     lines.append(f"CA source: {_runtime['ca_source']}")
+    refreshed = refresh_proxy()
+    if refreshed is not None:
+        _runtime["proxy"] = refreshed.describe()
     lines.append(f"Proxy: {_runtime['proxy']}")
     lines.append(f"Log file: {_runtime['log_file']}")
     return "\n".join(lines)

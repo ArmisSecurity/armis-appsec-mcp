@@ -2,6 +2,7 @@
 
 import os
 import sys
+import time
 
 import pytest
 
@@ -265,3 +266,162 @@ def test_missing_requests_ca_bundle_is_ignored(tmp_path, caplog):
     assert configure_ca_trust(env, inject=lambda: None) == "truststore"
     assert "SSL_CERT_FILE" not in env
     assert "ignoring" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# ~/.armis/network.env
+# ---------------------------------------------------------------------------
+class _Dialer:
+    """Fake reachability check: answers *up* and records each dial."""
+
+    def __init__(self, up: bool):
+        self.up = up
+        self.calls: list[tuple[str, int]] = []
+
+    def __call__(self, host: str, port: int) -> bool:
+        self.calls.append((host, port))
+        return self.up
+
+
+def _network_file(tmp_path, content: str) -> str:
+    path = tmp_path / "network.env"
+    path.write_text(content)
+    return str(path)
+
+
+class TestNetworkEnv:
+    def test_reachable_proxy_is_applied_with_its_no_proxy(self, tmp_path):
+        path = _network_file(
+            tmp_path,
+            "# enterprise-setup\nHTTPS_PROXY=http://proxy.corp:8080\n"
+            "export NO_PROXY='localhost,.corp'\nARMIS_CLIENT_SECRET=not-taken\n",
+        )
+        env: dict[str, str] = {}
+        dial = _Dialer(up=True)
+        choice = configure_proxy(API_URL, env, _no_system_proxy, _never_bypass, path, dial)
+        assert choice == ProxyChoice("network.env", "http://proxy.corp:8080")
+        assert env == {"HTTPS_PROXY": "http://proxy.corp:8080", "NO_PROXY": "localhost,.corp"}
+        assert dial.calls == [("proxy.corp", 8080)]
+
+    def test_unreachable_proxy_falls_back_to_the_system_proxy(self, tmp_path):
+        path = _network_file(tmp_path, "HTTPS_PROXY=http://proxy.corp:8080\nNO_PROXY=localhost\n")
+        env: dict[str, str] = {}
+        choice = configure_proxy(
+            API_URL,
+            env,
+            lambda: {"https": "http://sys:3128"},
+            _never_bypass,
+            path,
+            _Dialer(up=False),
+        )
+        assert choice.source == "system" and choice.url == "http://sys:3128"
+        assert "proxy.corp:8080" in choice.note and "unreachable" in choice.note
+        assert env == {"HTTPS_PROXY": "http://sys:3128"}
+
+    def test_unreachable_proxy_without_a_system_proxy_goes_direct(self, tmp_path):
+        path = _network_file(tmp_path, "HTTPS_PROXY=http://proxy.corp:8080\nNO_PROXY=localhost\n")
+        env = {"NO_PROXY": "user.example"}
+        choice = configure_proxy(
+            API_URL, env, _no_system_proxy, _never_bypass, path, _Dialer(up=False)
+        )
+        assert choice.source == "none"
+        assert env == {"NO_PROXY": "user.example"}
+
+    def test_env_proxy_wins_and_the_file_is_not_dialed(self, tmp_path):
+        path = _network_file(tmp_path, "HTTPS_PROXY=http://proxy.corp:8080\n")
+        env = {"HTTPS_PROXY": "http://mine:1"}
+        dial = _Dialer(up=True)
+        assert (
+            configure_proxy(API_URL, env, _no_system_proxy, _never_bypass, path, dial).source
+            == "env"
+        )
+        assert dial.calls == [] and env == {"HTTPS_PROXY": "http://mine:1"}
+        assert net_config.refresh_proxy(force=True) is None
+
+    def test_missing_or_bad_file_uses_the_system_path(self, tmp_path):
+        for content in (None, "HTTPS_PROXY http://proxy.corp:8080\n", "HTTPS_PROXY=http://:8080\n"):
+            path = (
+                str(tmp_path / "missing.env")
+                if content is None
+                else _network_file(tmp_path, content)
+            )
+            env: dict[str, str] = {}
+            dial = _Dialer(up=True)
+            choice = configure_proxy(API_URL, env, _no_system_proxy, _never_bypass, path, dial)
+            assert choice.source == "none", content
+            assert "HTTPS_PROXY" not in env
+
+    def test_refresh_switches_when_reachability_changes(self, tmp_path, monkeypatch):
+        path = _network_file(tmp_path, "HTTPS_PROXY=http://proxy.corp:8080\nNO_PROXY=.corp\n")
+        env = {"NO_PROXY": "user.example"}
+        dial = _Dialer(up=True)
+        configure_proxy(API_URL, env, _no_system_proxy, _never_bypass, path, dial)
+        assert env["HTTPS_PROXY"] == "http://proxy.corp:8080" and env["NO_PROXY"] == ".corp"
+
+        # Within the recheck interval nothing is dialed.
+        assert net_config.refresh_proxy().source == "network.env"
+        assert len(dial.calls) == 1
+
+        # Left the office: the proxy is gone, so connect directly and restore NO_PROXY.
+        dial.up = False
+        assert net_config.refresh_proxy(force=True).source == "none"
+        assert env == {"NO_PROXY": "user.example"}
+
+        # Back in the office.
+        dial.up = True
+        later = time.monotonic() + net_config.NETWORK_ENV_RECHECK_SECONDS + 1
+        monkeypatch.setattr(net_config.time, "monotonic", lambda: later)
+        assert net_config.refresh_proxy().source == "network.env"
+        assert env["HTTPS_PROXY"] == "http://proxy.corp:8080" and env["NO_PROXY"] == ".corp"
+
+    def test_api_host_bypassed_by_the_files_no_proxy_is_noted(self, tmp_path):
+        path = _network_file(tmp_path, "HTTPS_PROXY=http://proxy.corp:8080\nNO_PROXY=.armis.com\n")
+        choice = configure_proxy(
+            API_URL, {}, _no_system_proxy, _never_bypass, path, _Dialer(up=True)
+        )
+        assert choice.source == "network.env" and "bypassed by NO_PROXY" in choice.note
+
+    def test_describe_masks_credentials(self, tmp_path):
+        path = _network_file(tmp_path, "HTTPS_PROXY=http://u:topsecret@proxy.corp:8080\n")
+        down = configure_proxy(
+            API_URL, {}, _no_system_proxy, _never_bypass, path, _Dialer(up=False)
+        )
+        up = configure_proxy(API_URL, {}, _no_system_proxy, _never_bypass, path, _Dialer(up=True))
+        assert "topsecret" not in down.describe() and "topsecret" not in up.describe()
+
+
+class TestNetworkEnvParsing:
+    def test_quotes_bom_crlf_and_case(self, tmp_path):
+        path = tmp_path / "network.env"
+        path.write_bytes(
+            b'\xef\xbb\xbf# c\r\nhttps_proxy = "http://p:1"\r\nNO_PROXY=\r\nOTHER=x\r\n'
+        )
+        assert net_config.read_network_env(str(path)) == {"HTTPS_PROXY": "http://p:1"}
+
+    @pytest.mark.parametrize(
+        ("url", "address"),
+        [
+            ("http://proxy.corp:8080", ("proxy.corp", 8080)),
+            ("proxy.corp:3128", ("proxy.corp", 3128)),
+            ("http://u:p@proxy.corp", ("proxy.corp", 80)),
+            ("https://proxy.corp", ("proxy.corp", 443)),
+            ("http://[2001:db8::1]:8080", ("2001:db8::1", 8080)),
+            ("http://:8080", None),
+            ("http://proxy.corp:notaport", None),
+        ],
+    )
+    def test_proxy_address(self, url, address):
+        assert net_config.proxy_address(url) == address
+
+    def test_real_dial(self):
+        import socket
+
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        try:
+            assert net_config._dial("127.0.0.1", port)
+        finally:
+            server.close()
+        assert not net_config._dial("127.0.0.1", port)
