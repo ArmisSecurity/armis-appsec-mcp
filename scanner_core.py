@@ -14,11 +14,11 @@ import os
 import re
 import threading
 import time
-import urllib.parse
 from contextvars import ContextVar
 
 import httpx
 
+from api_host import current_target, require_https
 from auth import get_auth_header, invalidate_auth
 
 logger = logging.getLogger("appsec-mcp")
@@ -27,18 +27,6 @@ logger = logging.getLogger("appsec-mcp")
 # Output formatting constants
 # ---------------------------------------------------------------------------
 SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
-
-_LOCALHOST_HOSTS = {"localhost", "127.0.0.1", "::1"}
-
-# ---------------------------------------------------------------------------
-# API configuration
-# ---------------------------------------------------------------------------
-_API_URLS = {
-    "dev": "https://moose-dev.armis.com/api/v1",
-    "prod": "https://moose.armis.com/api/v1",
-}
-_APPSEC_ENV = os.environ.get("APPSEC_ENV", "prod")
-APPSEC_API_URL = os.environ.get("APPSEC_API_URL", _API_URLS.get(_APPSEC_ENV, _API_URLS["prod"]))
 
 SCAN_MODE = "fast"
 
@@ -125,11 +113,7 @@ def call_appsec_api(code: str) -> str:
     HTTP 429/502/503/504 are retried up to ``_MAX_TRANSIENT_RETRIES`` times with
     backoff, and concurrent calls are capped by ``_SCAN_SLOTS``.
     """
-    url = f"{APPSEC_API_URL.rstrip('/')}/scan/fast"
-
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" and parsed.hostname not in _LOCALHOST_HOSTS:
-        raise RuntimeError("APPSEC_API_URL must use HTTPS (except localhost).")
+    require_https(current_target().url)
 
     reauthed = False
     transient_retries = 0
@@ -140,6 +124,10 @@ def call_appsec_api(code: str) -> str:
         t_auth = time.monotonic()
         auth_header = get_auth_header()
         logger.info("Auth token ready in %.2fs", time.monotonic() - t_auth)
+        # Resolved after auth: the token just obtained may have revealed the region.
+        target = current_target()
+        url = f"{target.url.rstrip('/')}/scan/fast"
+        require_https(url)
 
         _enter_stage("waiting for a free scan slot")
         with _SCAN_SLOTS:
