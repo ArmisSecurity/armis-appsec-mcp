@@ -252,3 +252,57 @@ class TestEdgeCases:
         assert os.access(_GIT_HOOK_SCRIPT, os.X_OK), (
             f"Hook script not executable: {_GIT_HOOK_SCRIPT}"
         )
+
+
+def _fake_scan_staged(tmp_path, body):
+    """Put a stand-in scan-staged.py next to the hook; body is its Python code."""
+    script = tmp_path / "git-hooks" / "scan-staged.py"
+    script.write_text("import sys\n" + body)
+    return script
+
+
+class TestScanOnCommit:
+    """Without a valid pass the hook scans the staged changes itself."""
+
+    def test_findings_block_the_commit(self, hook_env):
+        tmp_path, hook, _hash = hook_env
+        _fake_scan_staged(
+            tmp_path, "print('2 HIGH/CRITICAL findings', file=sys.stderr)\nsys.exit(1)\n"
+        )
+        stdout, stderr, rc = _run_hook(tmp_path, hook)
+        assert rc == 1, stderr
+        assert "commit blocked" in stderr
+
+    def test_clean_scan_allows_the_commit(self, hook_env):
+        tmp_path, hook, staged_hash = hook_env
+        _fake_scan_staged(
+            tmp_path,
+            f"open({str(scan_pass_path(tmp_path))!r}, 'w').write({staged_hash!r})\n",
+        )
+        stdout, stderr, rc = _run_hook(tmp_path, hook)
+        assert rc == 0, stderr
+        assert "commit allowed" not in stderr
+
+    def test_stale_pass_is_rescanned(self, hook_env):
+        tmp_path, hook, _hash = hook_env
+        scan_pass_path(tmp_path).write_text("0" * 64)
+        _fake_scan_staged(tmp_path, "sys.exit(1)\n")
+        stdout, stderr, rc = _run_hook(tmp_path, hook)
+        assert rc == 1
+        assert "stale" in stderr
+
+    def test_scan_that_cannot_run_allows_with_a_warning(self, hook_env):
+        tmp_path, hook, _hash = hook_env
+        _fake_scan_staged(
+            tmp_path, "print('appsec: scan failed — offline (commit allowed)', file=sys.stderr)\n"
+        )
+        stdout, stderr, rc = _run_hook(tmp_path, hook)
+        assert rc == 0, stderr
+        assert "could not be scanned" in stderr
+
+    def test_scan_that_cannot_run_blocks_in_strict_mode(self, hook_env):
+        tmp_path, hook, _hash = hook_env
+        _fake_scan_staged(tmp_path, "pass\n")
+        stdout, stderr, rc = _run_hook(tmp_path, hook, {"APPSEC_HOOK_STRICT": "1"})
+        assert rc == 1
+        assert "STRICT MODE" in stderr

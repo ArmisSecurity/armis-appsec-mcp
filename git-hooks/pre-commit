@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Armis AppSec Scanner — portable git pre-commit hook
-# Installed via: make install-hooks | Fails OPEN by default
-# Set APPSEC_HOOK_STRICT=1 for fail-closed behavior.
+# Installed via: make install-hooks
+# Without a scan pass for the staged changes, scans them here and blocks the commit
+# on HIGH/CRITICAL findings. When the scan cannot run (no network, no credentials),
+# the commit is allowed with a warning; APPSEC_HOOK_STRICT=1 blocks it instead.
 
 # Resolve our own real location. This script may be invoked three ways:
 #   (a) directly, (b) via the legacy `.git/hooks/pre-commit -> ../../git-hooks/pre-commit`
@@ -46,13 +48,6 @@ fail_open() {
     exit 0
 }
 
-if [ ! -f "$SCAN_PASS" ]; then
-    echo "appsec: No scan pass found. Scan staged changes before committing." >&2
-    echo "  Hint: ask your AI assistant to 'scan staged changes'" >&2
-    echo "  Or: $VENV_PYTHON $PLUGIN_DIR/git-hooks/scan-staged.py" >&2
-    fail_open "no .scan-pass"
-fi
-
 # Compute current staged hash using the SAME Python function as server.py
 CURRENT_HASH=$(APPSEC_PLUGIN_DIR="$PLUGIN_DIR" "$VENV_PYTHON" -c "
 import os, sys
@@ -61,13 +56,33 @@ from hash_utils import compute_staged_hash
 h = compute_staged_hash()
 print(h) if h else sys.exit(1)
 " 2>/dev/null) || fail_open "could not compute staged hash"
-
-STORED_HASH=$(tr -d '[:space:]' < "$SCAN_PASS" 2>/dev/null || echo "")
 CURRENT_HASH=$(printf '%s' "$CURRENT_HASH" | tr -d '[:space:]')
-if [ "$CURRENT_HASH" != "$STORED_HASH" ]; then
+
+pass_matches() {
+    [ -f "$SCAN_PASS" ] || return 1
+    [ "$(tr -d '[:space:]' < "$SCAN_PASS" 2>/dev/null)" = "$CURRENT_HASH" ]
+}
+
+pass_matches && exit 0
+
+if [ ! -f "$SCAN_PASS" ]; then
+    echo "appsec: No scan pass found for the staged changes." >&2
+    reason="no .scan-pass"
+else
     echo "appsec: .scan-pass is stale (staged changes differ from last scan)." >&2
-    echo "  Re-scan staged changes before committing." >&2
-    fail_open "stale .scan-pass"
+    reason="stale .scan-pass"
 fi
 
-exit 0
+SCAN_STAGED="$PLUGIN_DIR/git-hooks/scan-staged.py"
+if [ ! -f "$SCAN_STAGED" ]; then
+    echo "  Hint: ask your AI assistant to 'scan staged changes'" >&2
+    fail_open "$reason"
+fi
+
+echo "appsec: scanning the staged changes..." >&2
+if ! "$VENV_PYTHON" "$SCAN_STAGED"; then
+    echo "appsec: commit blocked. Fix the findings above, or mark accepted ones with armis:ignore, then commit again." >&2
+    exit 1
+fi
+pass_matches && exit 0
+fail_open "the staged changes could not be scanned"

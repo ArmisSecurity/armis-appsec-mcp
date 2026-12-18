@@ -154,7 +154,7 @@ For a client-agnostic commit gate that works regardless of which AI tool you use
 make install-hooks
 ```
 
-This installs a git pre-commit hook that verifies the scan-pass (stored inside `.git/`, so it never clutters your working tree) before allowing commits. It fails **open** by default (plugin bugs never block developers). Set `APPSEC_HOOK_STRICT=1` for fail-closed behavior.
+This installs a git pre-commit hook that verifies the scan-pass (stored inside `.git/`, so it never clutters your working tree) before allowing commits. Without a valid scan-pass it scans the staged changes itself and blocks the commit on HIGH or CRITICAL findings. When that scan cannot run (no network, no credentials, a plugin problem), the commit is allowed with a warning; set `APPSEC_HOOK_STRICT=1` to block it instead.
 
 To remove: `make uninstall-hooks`
 
@@ -223,7 +223,7 @@ If HIGH/CRITICAL findings are found, the assistant will attempt to fix them. If 
 | `APPSEC_MAX_CONCURRENT_SCANS` | `3` | Scan requests in flight at once (1–16); extra scans wait. Rate-limit (429) and 5xx responses are retried with backoff |
 | `APPSEC_DEBUG` | (unset) | Set to any value to enable debug logging |
 | `APPSEC_TRANSPORT` | `stdio` | MCP transport (`stdio`, `sse`) |
-| `APPSEC_HOOK_STRICT` | (unset) | Set to `1` for fail-closed git hook |
+| `APPSEC_HOOK_STRICT` | (unset) | Set to `1` to block commits the git hook cannot scan |
 | `SSL_CERT_FILE` / `SSL_CERT_DIR` / `REQUESTS_CA_BUNDLE` | (unset) | Explicit CA bundle; overrides the OS certificate store |
 | `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | (unset) | Explicit proxy config; overrides the OS proxy settings |
 
