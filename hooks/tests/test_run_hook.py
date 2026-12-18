@@ -94,3 +94,21 @@ def test_a_candidate_outside_windowsapps_starts_once(hooks_dir, tmp_path):
     r = _run(hooks_dir, [str(real_dir), os.path.dirname(shutil.which("cat"))])
     assert r.returncode == 0, r.stderr
     assert len(log.read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("layout", [("bin", "python"), ("Scripts", "python.exe")])
+def test_the_plugin_venv_wins_over_path(hooks_dir, tmp_path, layout):
+    """PATH's first python3 can be too old for the hooks (macOS /usr/bin/python3 is 3.9)."""
+    venv_python = hooks_dir.parent / ".venv" / layout[0] / layout[1]
+    venv_python.parent.mkdir(parents=True)
+    venv_python.symlink_to(sys.executable)
+    too_old = _path_dir(tmp_path, "usr-bin", {"python3": 3})
+    r = _run(hooks_dir, [too_old])
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "'{\"tool_name\": \"Bash\"}' ['--stdout-json']"
+
+
+def test_without_a_venv_path_is_searched(hooks_dir, tmp_path):
+    first = _path_dir(tmp_path, "usr-bin", {"python3": 3})
+    r = _run(hooks_dir, [first])
+    assert r.returncode == 3

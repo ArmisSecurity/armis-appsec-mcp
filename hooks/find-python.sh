@@ -48,6 +48,15 @@ find_python() {
 # run_hook, because the shell Claude Code starts may not have sh or dirname on PATH
 # (Git for Windows' usr/bin/bash.exe run without a login profile).
 run_hook() {
+    # The plugin's own environment first: it is the Python the hooks were installed
+    # for. The first python3 on PATH can be too old for them (macOS's /usr/bin/python3
+    # is 3.9), and a hook that fails to start leaves the gate off without a word.
+    _rh_root=${1%/hooks/*}
+    for _rh_py in "$_rh_root/.venv/bin/python" "$_rh_root/.venv/Scripts/python.exe"; do
+        if [ -x "$_rh_py" ] && [ ! -d "$_rh_py" ]; then
+            exec "$_rh_py" "$@"
+        fi
+    done
     if ! find_python; then
         echo "armis-appsec: no working python3/python/py on PATH; hook not run, commit gate is OFF." >&2
         return 1

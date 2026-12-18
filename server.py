@@ -90,16 +90,24 @@ _runtime: dict[str, str] = {
 
 
 def _hook_python_report() -> str:
-    """Which interpreter the commit-gate hooks will pick from PATH, and whether it runs.
+    """Which interpreter the commit-gate hooks will use, and whether it runs.
 
-    Mirrors hooks/find-python.sh: the first python3, then python, in an absolute
-    PATH entry, passing over WindowsApps candidates that don't run (the Microsoft
-    Store stubs), then ``py -3`` (the Windows launcher). Outside WindowsApps the
+    Mirrors hooks/find-python.sh: the plugin's .venv when it has one, else the first
+    python3, then python, in an absolute PATH entry, passing over WindowsApps
+    candidates that don't run (the Microsoft Store stubs), then ``py -3`` (the
+    Windows launcher). Outside WindowsApps the
     hooks take the first match without probing it, so a broken one there (a stale
     pyenv shim) is reported, not skipped. A hook that can't start is a non-blocking
     error in Claude Code, which silently disables the commit gate and the forgery
     guard, so report it.
     """
+    plugin_root = os.environ.get("CLAUDE_PLUGIN_ROOT", _plugin_dir)
+    for venv_python in (
+        os.path.join(plugin_root, ".venv", "bin", "python"),
+        os.path.join(plugin_root, ".venv", "Scripts", "python.exe"),
+    ):
+        if os.path.isfile(venv_python) and os.access(venv_python, os.X_OK):
+            return f"Hook interpreter: the plugin's environment ({venv_python})"
     dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(d)]
     candidates = [
         (n, shutil.which(n, path=d), ["-c", "0"]) for n in ("python3", "python") for d in dirs

@@ -64,7 +64,7 @@ def test_powershell_hook_probes_every_path_match():
     assert "if ($p -match '[\\\\/]WindowsApps[\\\\/]') { & $p @a -c 0" in cmd
     # Windows PowerShell 5.1 strips embedded double quotes from a native command's argument.
     assert '"' not in cmd
-    assert cmd.index("-c 0 *> $null") < cmd.index("$input |")
+    assert cmd.index("-c 0 *> $null") < cmd.rindex("$input |")
     assert cmd.index("'py'") < cmd.index("'python'") < cmd.index("'python3'")
 
 
@@ -276,6 +276,8 @@ def test_hook_python_report(monkeypatch, tmp_path):
     sys.path.insert(0, _ROOT)
     import server
 
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(tmp_path / "plugin-without-venv"))
+
     monkeypatch.setattr(
         server.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0)
     )
@@ -291,6 +293,8 @@ def test_hook_python_report_probe_does_not_inherit_stdin(monkeypatch, tmp_path):
     """On Windows a child inheriting the transport's stdin pipe hangs, so the probe must detach."""
     sys.path.insert(0, _ROOT)
     import server
+
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(tmp_path / "plugin-without-venv"))
 
     seen = {}
 
@@ -309,6 +313,8 @@ def test_hook_python_report_skips_store_stub_earlier_on_path(monkeypatch, tmp_pa
     sys.path.insert(0, _ROOT)
     import server
 
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(tmp_path / "plugin-without-venv"))
+
     def fake_run(cmd, **kwargs):
         return subprocess.CompletedProcess(cmd, 49 if "WindowsApps" in cmd[0] else 0)
 
@@ -321,10 +327,37 @@ def test_hook_python_report_skips_store_stub_earlier_on_path(monkeypatch, tmp_pa
     _report_names(server._hook_python_report(), "python3", python3)
 
 
+def test_powershell_hook_uses_the_plugin_venv_before_path():
+    cmd = _by_matcher("PowerShell")["command"]
+    venv = "$v = '${CLAUDE_PLUGIN_ROOT}/.venv/Scripts/python.exe';"
+    assert venv in cmd
+    assert "if (Test-Path -LiteralPath $v -PathType Leaf) { $input | & $v $s --stdout-json;" in cmd
+    assert cmd.index(venv) < cmd.index("foreach ($n in")
+
+
+@pytest.mark.parametrize("layout", [("bin", "python"), ("Scripts", "python.exe")])
+def test_hook_python_report_names_the_plugin_venv(monkeypatch, tmp_path, layout):
+    """The hooks run the plugin's own environment first, whatever PATH holds."""
+    sys.path.insert(0, _ROOT)
+    import server
+
+    root = tmp_path / "plugin"
+    venv_python = root / ".venv" / layout[0] / layout[1]
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text("")
+    venv_python.chmod(0o755)
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(root))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    report = server._hook_python_report()
+    assert report == f"Hook interpreter: the plugin's environment ({venv_python})", report
+
+
 def test_hook_python_report_flags_a_broken_first_match_outside_windowsapps(monkeypatch, tmp_path):
     """The hooks exec it without probing, so the gate is off; say so instead of skipping it."""
     sys.path.insert(0, _ROOT)
     import server
+
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(tmp_path / "plugin-without-venv"))
 
     def fake_run(cmd, **kwargs):
         return subprocess.CompletedProcess(cmd, 127 if "pyenv" in cmd[0] else 0)
