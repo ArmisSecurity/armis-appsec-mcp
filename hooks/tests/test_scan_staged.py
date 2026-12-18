@@ -46,7 +46,9 @@ def _init_git_repo(path, staged_content="print('hello')\n"):
     return hashlib.sha256(result.stdout).hexdigest()
 
 
-def _run_scan_staged(tmp_path, mock_response=None, mock_auth_error=None, env_override=None):
+def _run_scan_staged(
+    tmp_path, mock_response=None, mock_auth_error=None, env_override=None, argv=None
+):
     """Run scan-staged.py via a wrapper that patches network calls.
 
     Instead of modifying the real script, we write a thin wrapper that:
@@ -81,6 +83,7 @@ def _run_scan_staged(tmp_path, mock_response=None, mock_auth_error=None, env_ove
         scanner_core.call_appsec_api = fake_call_appsec_api
 
         os.chdir({repr(str(tmp_path))})
+        sys.argv = ["scan-staged.py", *{repr(list(argv or []))}]
 
         import importlib.util
         spec = importlib.util.spec_from_file_location(

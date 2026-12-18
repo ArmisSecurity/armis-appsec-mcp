@@ -83,6 +83,10 @@ def main():
             )
             sys.exit(2)
 
+        if result.decision == "warn":
+            print(json.dumps({"systemMessage": result.system_message}))
+            sys.exit(0)
+
         print(json.dumps({}))
         sys.exit(0)
 

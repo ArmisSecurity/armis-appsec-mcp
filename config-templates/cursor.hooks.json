@@ -5,7 +5,7 @@
       {
         "command": ". \"/absolute/path/to/armis-appsec-mcp/hooks/find-python.sh\" && run_hook \"/absolute/path/to/armis-appsec-mcp/hooks/cursor_pre_tool.py\"",
         "matcher": "\\b[Gg][Ii][Tt]\\b|\\b[Gg][Hh]\\b|[Ss][Cc][Aa][Nn]-[Pp]|[Aa][Rr][Mm][Ii][Ss]-~",
-        "timeout": 10
+        "timeout": 120
       }
     ],
     "preToolUse": [

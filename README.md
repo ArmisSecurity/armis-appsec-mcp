@@ -144,7 +144,7 @@ chmod 600 "$PLUGIN_DIR/.env"
 | Commit gate (soft) | Native hook | .cursor/rules | instructions | AGENTS.md | — | AGENTS.md | — |
 | /security-scan | Yes | — | — | — | — | — | — |
 
-"Native hook" = PreToolUse hook wired into the client's tool pipeline (blocks the command before it runs, injects a scan instruction). "Git hook" = portable `pre-commit` script (installed via `make install-hooks`). VS Code is the only client without a native hook template.
+"Native hook" = PreToolUse hook wired into the client's tool pipeline (checks the command before it runs). Without a scan pass for the staged changes it scans them itself, like the git hook: HIGH or CRITICAL findings block the commit and are shown to the agent, a clean scan lets it through, and a scan that cannot run (no network, no credentials, MCP server down) lets it through with a warning unless `APPSEC_HOOK_STRICT=1`. "Git hook" = portable `pre-commit` script (installed via `make install-hooks`). VS Code is the only client without a native hook template.
 
 ## Optional: Git Pre-Commit Hook
 
@@ -223,7 +223,8 @@ If HIGH/CRITICAL findings are found, the assistant will attempt to fix them. If 
 | `APPSEC_MAX_CONCURRENT_SCANS` | `3` | Scan requests in flight at once (1–16); extra scans wait. Rate-limit (429) and 5xx responses are retried with backoff |
 | `APPSEC_DEBUG` | (unset) | Set to any value to enable debug logging |
 | `APPSEC_TRANSPORT` | `stdio` | MCP transport (`stdio`, `sse`) |
-| `APPSEC_HOOK_STRICT` | (unset) | Set to `1` to block commits the git hook cannot scan |
+| `APPSEC_HOOK_STRICT` | (unset) | Set to `1` to block commits the git hook or the agent hooks cannot scan |
+| `APPSEC_HOOK_SELF_SCAN` | (unset) | Set to `0` so the agent hooks never scan by themselves and always ask the agent to run `scan_diff` first |
 | `SSL_CERT_FILE` / `SSL_CERT_DIR` / `REQUESTS_CA_BUNDLE` | (unset) | Explicit CA bundle; overrides the OS certificate store |
 | `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | (unset) | Explicit proxy config; overrides the OS proxy settings |
 

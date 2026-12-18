@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": ". \"/absolute/path/to/armis-appsec-mcp/hooks/find-python.sh\" && run_hook \"/absolute/path/to/armis-appsec-mcp/hooks/gemini_pre_tool.py\"",
-            "timeout": 10000
+            "timeout": 120000
           }
         ]
       }
