@@ -37,6 +37,8 @@ Proxy selection:
   unless the API host is bypassed by ``NO_PROXY`` or the OS bypass list, exported
   as ``HTTPS_PROXY`` (source ``system``). When the host is bypassed, the host is
   appended to ``NO_PROXY`` so httpx's own system fallback can't re-apply it.
+  ``also_hosts`` (other hosts the API may move to at runtime) get the same
+  bypass treatment.
 - PAC / WPAD auto-config is not supported; only a static proxy is read.
 
 Fail-open: any error here leaves the httpx defaults in place.
@@ -50,7 +52,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, MutableMapping
+from collections.abc import Callable, Iterable, MutableMapping
 from dataclasses import dataclass, field
 
 logger = logging.getLogger("appsec-mcp")
@@ -195,11 +197,15 @@ def configure_proxy(
     system_bypass: Callable[[str], bool] = _system_bypass,
     network_env_path: str | None = None,
     dial: Callable[[str, int], bool] | None = None,
+    also_hosts: Iterable[str] = (),
 ) -> ProxyChoice:
     """Select the proxy for *api_url* (see module docstring) and apply it to env."""
     global _network_env
     env = os.environ if environ is None else environ
     host = urllib.parse.urlsplit(api_url).hostname or ""
+    extra_hosts = tuple(
+        h for h in (urllib.parse.urlsplit(u).hostname or "" for u in also_hosts) if h and h != host
+    )
     env_bypassed = _no_proxy_bypasses(host, _env_no_proxy(env))
 
     set_vars = [v for v in PROXY_ENV_VARS if env.get(v)]
@@ -226,7 +232,7 @@ def configure_proxy(
     with _network_env_lock:
         _network_env = None
         if not proxy:
-            return _system_choice(env, host, system_proxies, system_bypass)
+            return _system_choice(env, host, system_proxies, system_bypass, extra_hosts)
         state = _NetworkEnv(
             path=path,
             vars=file_vars,
@@ -237,6 +243,7 @@ def configure_proxy(
             system_proxies=system_proxies,
             system_bypass=system_bypass,
             dial=dial or _dial,
+            extra_hosts=extra_hosts,
         )
         _network_env = state
         return state.select(state.reachable())
@@ -247,10 +254,11 @@ def _system_choice(
     host: str,
     system_proxies: Callable[[], dict[str, str]],
     system_bypass: Callable[[str], bool],
+    extra_hosts: tuple[str, ...] = (),
     note: str = "",
 ) -> ProxyChoice:
     """Apply the OS proxy for *host*; *note* is added to the result."""
-    choice = _system_choice_unnoted(env, host, system_proxies, system_bypass)
+    choice = _system_choice_unnoted(env, host, system_proxies, system_bypass, extra_hosts)
     if note:
         return ProxyChoice(
             choice.source, choice.url, "; ".join(n for n in (note, choice.note) if n)
@@ -263,6 +271,7 @@ def _system_choice_unnoted(
     host: str,
     system_proxies: Callable[[], dict[str, str]],
     system_bypass: Callable[[str], bool],
+    extra_hosts: tuple[str, ...],
 ) -> ProxyChoice:
     env_bypassed = _no_proxy_bypasses(host, _env_no_proxy(env))
     try:
@@ -275,6 +284,18 @@ def _system_choice_unnoted(
         return ProxyChoice("none")
     if "://" not in url:
         url = f"http://{url}"
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+
+    for extra in extra_hosts:
+        if _no_proxy_bypasses(extra, _env_no_proxy(env)):
+            continue
+        try:
+            extra_bypassed = system_bypass(extra)
+        except Exception as e:
+            logger.warning("Could not read system proxy bypass list: %s", e)
+            extra_bypassed = False
+        if extra_bypassed or scheme not in _SUPPORTED_PROXY_SCHEMES:
+            _append_no_proxy(env, extra)
 
     if env_bypassed:
         return ProxyChoice("none", note=f"system proxy {mask_url(url)} bypassed by NO_PROXY")
@@ -287,7 +308,6 @@ def _system_choice_unnoted(
         _append_no_proxy(env, host)
         return ProxyChoice("none", note=f"system proxy {mask_url(url)} bypassed for {host}")
 
-    scheme = urllib.parse.urlsplit(url).scheme.lower()
     if scheme not in _SUPPORTED_PROXY_SCHEMES:
         # httpx can't use it (e.g. socks4 from the registry) and would raise on
         # every request; pin the API host to a direct connection instead.
@@ -404,6 +424,7 @@ class _NetworkEnv:
     system_proxies: Callable[[], dict[str, str]]
     system_bypass: Callable[[str], bool]
     dial: Callable[[str, int], bool]
+    extra_hosts: tuple[str, ...] = ()
     applied: bool = False
     checked_at: float = 0.0
     choice: ProxyChoice = field(default_factory=lambda: ProxyChoice("none"))
@@ -449,6 +470,7 @@ class _NetworkEnv:
                 self.api_host,
                 self.system_proxies,
                 self.system_bypass,
+                self.extra_hosts,
                 note=f"proxy {mask_url(self.proxy)} in {self.path} unreachable",
             )
         return self.choice

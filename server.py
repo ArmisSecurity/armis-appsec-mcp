@@ -41,6 +41,7 @@ if os.path.isfile(_env_file):
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
+import api_host
 from auth import get_auth_method, get_auth_status, get_pending_signin, init_auth
 from hash_utils import (
     cleanup_legacy_scan_pass,
@@ -57,7 +58,6 @@ from scan_gate import (
     write_or_clear_scan_pass,
 )
 from scanner_core import (
-    APPSEC_API_URL,
     MAX_CONCURRENT_SCANS,
     ScanStage,
     build_diff_line_map,
@@ -653,8 +653,12 @@ def _plugin_version(plugin_root: str) -> str:
 
 def get_debug_config() -> str:
     """Return masked configuration string for debugging."""
-    api_url = os.environ.get("APPSEC_API_URL", "default")
+    try:
+        api_url = api_host.current_target().describe()
+    except api_host.RegionConfigError as e:
+        api_url = f"ERROR: {e}"
     env = os.environ.get("APPSEC_ENV", "prod")
+    region = os.environ.get("ARMIS_REGION", "").strip() or "not set (detected from token)"
     # CWE-522: report only presence of the client ID, never any of its bytes.
     # The old `raw_id[:4]***` mask still leaked the first 4 chars of a
     # credential into debug output/logs; mirror the secret's presence-only
@@ -687,6 +691,7 @@ def get_debug_config() -> str:
         f"Auth method: {auth_method}",
         f"API URL: {api_url}",
         f"Env: {env}",
+        f"ARMIS_REGION: {region}",
         f"Client ID: {has_client_id}",
         f"Client Secret: {has_secret}",
         f"Tenant ID: {has_tenant}",
@@ -1339,7 +1344,14 @@ def _setup_proxy() -> str:
     proxy settings as they are.
     """
     try:
-        return configure_proxy(APPSEC_API_URL).describe()
+        try:
+            target = api_host.current_target()
+        except api_host.RegionConfigError:
+            target = api_host.ApiTarget(api_host.PRIMARY_API_URL, api_host.SOURCE_DEFAULT)
+        return configure_proxy(
+            target.url,
+            also_hosts=() if target.pinned else api_host.REGIONAL_API_URLS,
+        ).describe()
     except Exception:
         logger.exception("Proxy setup failed; using the environment's proxy settings as they are")
         return "setup failed (see the log)"
@@ -1374,7 +1386,7 @@ def main() -> None:
         sys.executable,
         platform.platform(),
     )
-    logger.info("API URL: %s (env %s)", APPSEC_API_URL, os.environ.get("APPSEC_ENV", "prod"))
+    api_host.log_startup()
     logger.info("CA source: %s", _runtime["ca_source"])
     logger.info("Proxy: %s (PAC/WPAD auto-config not supported)", _runtime["proxy"])
     logger.info("Log file: %s", _runtime["log_file"])
@@ -1382,7 +1394,7 @@ def main() -> None:
         logger.info("%s", line)
 
     try:
-        init_auth(APPSEC_API_URL)
+        init_auth()
     except RuntimeError as e:
         logger.warning("Auth not configured: %s — scans will fail until credentials are set.", e)
     logger.info("Auth method: %s", get_auth_method())

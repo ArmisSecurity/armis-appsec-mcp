@@ -445,50 +445,57 @@ class TestFormatFindingsOutOfScope:
 # URL validation (call_appsec_api checks)
 # ---------------------------------------------------------------------------
 class TestURLValidation:
-    def test_http_non_localhost_raises(self):
+    def test_http_non_localhost_raises(self, monkeypatch):
         """Non-HTTPS, non-localhost URL raises RuntimeError."""
         import scanner_core
 
-        original_url = scanner_core.APPSEC_API_URL
-        try:
-            scanner_core.APPSEC_API_URL = "http://evil.com/api/v1"
-            with patch("scanner_core.get_auth_header", return_value="Bearer fake"):
-                with pytest.raises(RuntimeError, match="HTTPS"):
-                    scanner_core.call_appsec_api("code")
-        finally:
-            scanner_core.APPSEC_API_URL = original_url
+        monkeypatch.setenv("APPSEC_API_URL", "http://evil.com/api/v1")
+        with patch("scanner_core.get_auth_header", return_value="Bearer fake"):
+            with pytest.raises(RuntimeError, match="HTTPS"):
+                scanner_core.call_appsec_api("code")
 
-    def test_http_localhost_allowed(self):
-        """HTTP with localhost hostname does not raise HTTPS error.
-
-        It will fail on connection since there's no server, but it should
-        NOT raise the HTTPS validation error.
-        """
+    def test_http_localhost_allowed(self, monkeypatch):
+        """HTTP with localhost hostname does not raise the HTTPS validation error."""
         import scanner_core
 
-        original_url = scanner_core.APPSEC_API_URL
-        try:
-            scanner_core.APPSEC_API_URL = "http://localhost:8001/api/v1"
-            with patch("scanner_core.get_auth_header", return_value="Bearer fake"):
-                # Should raise a connection error, NOT a RuntimeError about HTTPS
-                with pytest.raises(Exception) as exc_info:
-                    scanner_core.call_appsec_api("code")
-                assert "HTTPS" not in str(exc_info.value)
-        finally:
-            scanner_core.APPSEC_API_URL = original_url
+        monkeypatch.setenv("APPSEC_API_URL", "http://localhost:8001/api/v1")
+        with (
+            patch("scanner_core.get_auth_header", return_value="Bearer fake"),
+            patch("scanner_core.httpx.post", side_effect=httpx.ConnectError("refused")),
+        ):
+            with pytest.raises(Exception) as exc_info:
+                scanner_core.call_appsec_api("code")
+            assert "HTTPS" not in str(exc_info.value)
 
-    def test_http_evil_localhost_rejected(self):
+    def test_http_evil_localhost_rejected(self, monkeypatch):
         """S-4: http://evil-localhost.com is NOT treated as localhost."""
         import scanner_core
 
-        original_url = scanner_core.APPSEC_API_URL
-        try:
-            scanner_core.APPSEC_API_URL = "http://evil-localhost.com/api/v1"
-            with patch("scanner_core.get_auth_header", return_value="Bearer fake"):
-                with pytest.raises(RuntimeError, match="HTTPS"):
-                    scanner_core.call_appsec_api("code")
-        finally:
-            scanner_core.APPSEC_API_URL = original_url
+        monkeypatch.setenv("APPSEC_API_URL", "http://evil-localhost.com/api/v1")
+        with patch("scanner_core.get_auth_header", return_value="Bearer fake"):
+            with pytest.raises(RuntimeError, match="HTTPS"):
+                scanner_core.call_appsec_api("code")
+
+
+def _ok(raw="```json\n[]\n```"):
+    r = MagicMock()
+    r.status_code = 200
+    r.headers = {}
+    r.json.return_value = {"raw_response": raw}
+    r.raise_for_status = MagicMock()
+    return r
+
+
+def _error(status, body=None, headers=None):
+    r = MagicMock()
+    r.status_code = status
+    r.headers = headers or {}
+    if body is None:
+        r.json.side_effect = ValueError("no json")
+    else:
+        r.json.return_value = body
+    r.raise_for_status.side_effect = httpx.HTTPStatusError("err", request=MagicMock(), response=r)
+    return r
 
 
 # ---------------------------------------------------------------------------
@@ -496,113 +503,120 @@ class TestURLValidation:
 # ---------------------------------------------------------------------------
 class TestCallAppsecApiHappyPath:
     def test_sends_correct_payload_and_returns_raw_response(self):
-        """Verify: URL, auth header, timeout, payload, and return value."""
+        """Verify: URL, auth header, user agent, timeout, payload, and return value."""
+        import scanner_core
+        from moose_http import plugin_version
+
+        with patch("scanner_core.get_auth_header", return_value="Bearer test-token"):
+            with patch("scanner_core.httpx.post", return_value=_ok()) as mock_post:
+                result = scanner_core.call_appsec_api("print('hello')")
+
+        mock_post.assert_called_once()
+        call_args = mock_post.call_args
+        assert call_args.kwargs["json"] == {"code": "print('hello')", "mode": "fast"}
+        assert call_args.kwargs["headers"] == {
+            "Authorization": "Bearer test-token",
+            "User-Agent": f"armis-appsec-mcp/{plugin_version()}",
+        }
+        timeout = call_args.kwargs["timeout"]
+        assert (timeout.connect, timeout.read) == (60.0, 120.0)
+        assert call_args.args[0] == "https://moose.armis.com/api/v1/scan/fast"
+        assert result == "```json\n[]\n```"
+
+
+# ---------------------------------------------------------------------------
+# call_appsec_api host resolution
+# ---------------------------------------------------------------------------
+class TestCallAppsecApiHost:
+    def _posted_url(self, header_side_effect=None):
         import scanner_core
 
-        original_url = scanner_core.APPSEC_API_URL
-        try:
-            scanner_core.APPSEC_API_URL = "https://moose.armis.com/api/v1"
+        with (
+            patch("scanner_core.get_auth_header", side_effect=header_side_effect or ["Bearer t"]),
+            patch("scanner_core.httpx.post", return_value=_ok()) as mock_post,
+        ):
+            scanner_core.call_appsec_api("code")
+        return mock_post.call_args.args[0]
 
-            mock_response = MagicMock()
-            mock_response.json.return_value = {"raw_response": "```json\n[]\n```"}
-            mock_response.raise_for_status = MagicMock()
+    def test_armis_region_eu1_routes_to_eu(self, monkeypatch):
+        monkeypatch.setenv("ARMIS_REGION", " EU1 ")
+        assert self._posted_url() == "https://eu.moose.armis.com/api/v1/scan/fast"
 
-            with patch("scanner_core.get_auth_header", return_value="Bearer test-token"):
-                with patch("scanner_core.httpx.post", return_value=mock_response) as mock_post:
-                    result = scanner_core.call_appsec_api("print('hello')")
+    def test_token_region_learned_during_auth_routes_the_same_scan(self):
+        import api_host
 
-            mock_post.assert_called_once()
-            call_args = mock_post.call_args
-            assert call_args.kwargs["json"] == {
-                "code": "print('hello')",
-                "mode": "fast",
-            }
-            assert call_args.kwargs["headers"] == {"Authorization": "Bearer test-token"}
-            timeout = call_args.kwargs["timeout"]
-            assert (timeout.connect, timeout.read) == (60.0, 120.0)
-            assert "scan/fast" in call_args.args[0]
-            assert result == "```json\n[]\n```"
-        finally:
-            scanner_core.APPSEC_API_URL = original_url
+        def header():
+            api_host.note_token_region("eu1")
+            return "Bearer t"
+
+        assert self._posted_url(header) == "https://eu.moose.armis.com/api/v1/scan/fast"
+        # Later scans stay on the discovered host.
+        assert self._posted_url() == "https://eu.moose.armis.com/api/v1/scan/fast"
+
+    def test_override_beats_token_region(self, monkeypatch):
+        import api_host
+
+        monkeypatch.setenv("APPSEC_API_URL", "https://custom.example.com/api/v1")
+        api_host.note_token_region("eu1")
+        assert self._posted_url() == "https://custom.example.com/api/v1/scan/fast"
+
+    def test_unknown_armis_region_fails_before_any_request(self, monkeypatch):
+        import scanner_core
+
+        monkeypatch.setenv("ARMIS_REGION", "eu-west-1")
+        with (
+            patch("scanner_core.get_auth_header") as mock_header,
+            patch("scanner_core.httpx.post") as mock_post,
+        ):
+            with pytest.raises(RuntimeError, match=r"'eu-west-1'.*us1, eu1, au1"):
+                scanner_core.call_appsec_api("code")
+        mock_header.assert_not_called()
+        mock_post.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
 # call_appsec_api 401 re-auth + retry
 # ---------------------------------------------------------------------------
 class TestCallAppsecApi401Retry:
-    def _resp(self, status, raw="```json\n[]\n```"):
-        r = MagicMock()
-        r.status_code = status
-        r.json.return_value = {"raw_response": raw}
-        r.raise_for_status = MagicMock()
-        return r
-
     def test_401_invalidates_and_retries_once_then_succeeds(self):
         import scanner_core
 
-        original_url = scanner_core.APPSEC_API_URL
-        try:
-            scanner_core.APPSEC_API_URL = "https://moose.armis.com/api/v1"
-            responses = [self._resp(401), self._resp(200)]
+        with (
+            patch("scanner_core.get_auth_header", return_value="Bearer t"),
+            patch("scanner_core.invalidate_auth") as mock_invalidate,
+            patch("scanner_core.httpx.post", side_effect=[_error(401), _ok()]) as mock_post,
+        ):
+            result = scanner_core.call_appsec_api("code")
 
-            with (
-                patch("scanner_core.get_auth_header", return_value="Bearer t"),
-                patch("scanner_core.invalidate_auth") as mock_invalidate,
-                patch("scanner_core.httpx.post", side_effect=responses) as mock_post,
-            ):
-                result = scanner_core.call_appsec_api("code")
-
-            assert result == "```json\n[]\n```"
-            mock_invalidate.assert_called_once()  # session dropped before retry
-            assert mock_post.call_count == 2  # retried exactly once
-
-        finally:
-            scanner_core.APPSEC_API_URL = original_url
+        assert result == "```json\n[]\n```"
+        mock_invalidate.assert_called_once()  # session dropped before retry
+        assert mock_post.call_count == 2  # retried exactly once
 
     def test_persistent_401_raises_after_single_retry(self):
-        import httpx
-
         import scanner_core
 
-        original_url = scanner_core.APPSEC_API_URL
-        try:
-            scanner_core.APPSEC_API_URL = "https://moose.armis.com/api/v1"
-            second = self._resp(401)
-            second.raise_for_status.side_effect = httpx.HTTPStatusError(
-                "Unauthorized", request=MagicMock(), response=second
-            )
+        with (
+            patch("scanner_core.get_auth_header", return_value="Bearer t"),
+            patch("scanner_core.invalidate_auth") as mock_invalidate,
+            patch("scanner_core.httpx.post", side_effect=[_error(401), _error(401)]) as mock_post,
+        ):
+            with pytest.raises(scanner_core.ScanAPIError) as exc_info:
+                scanner_core.call_appsec_api("code")
 
-            with (
-                patch("scanner_core.get_auth_header", return_value="Bearer t"),
-                patch("scanner_core.invalidate_auth") as mock_invalidate,
-                patch(
-                    "scanner_core.httpx.post", side_effect=[self._resp(401), second]
-                ) as mock_post,
-            ):
-                with pytest.raises(httpx.HTTPStatusError):
-                    scanner_core.call_appsec_api("code")
-
-            assert mock_post.call_count == 2  # one retry, no infinite loop
-            mock_invalidate.assert_called_once()
-
-        finally:
-            scanner_core.APPSEC_API_URL = original_url
+        assert exc_info.value.status_code == 401
+        assert mock_post.call_count == 2  # one retry, no infinite loop
+        mock_invalidate.assert_called_once()
 
     def test_no_invalidate_on_success(self):
         import scanner_core
 
-        original_url = scanner_core.APPSEC_API_URL
-        try:
-            scanner_core.APPSEC_API_URL = "https://moose.armis.com/api/v1"
-            with (
-                patch("scanner_core.get_auth_header", return_value="Bearer t"),
-                patch("scanner_core.invalidate_auth") as mock_invalidate,
-                patch("scanner_core.httpx.post", return_value=self._resp(200)),
-            ):
-                scanner_core.call_appsec_api("code")
-            mock_invalidate.assert_not_called()
-        finally:
-            scanner_core.APPSEC_API_URL = original_url
+        with (
+            patch("scanner_core.get_auth_header", return_value="Bearer t"),
+            patch("scanner_core.invalidate_auth") as mock_invalidate,
+            patch("scanner_core.httpx.post", return_value=_ok()),
+        ):
+            scanner_core.call_appsec_api("code")
+        mock_invalidate.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -624,14 +638,13 @@ class TestCallAppsecApiTransientRetry:
         import scanner_core
 
         with (
-            patch.object(scanner_core, "APPSEC_API_URL", "https://moose.armis.com/api/v1"),
             patch("scanner_core.get_auth_header", return_value="Bearer t"),
             patch("scanner_core.httpx.post", side_effect=responses) as mock_post,
             patch("scanner_core.time.sleep") as mock_sleep,
         ):
             try:
                 result = scanner_core.call_appsec_api("code")
-            except httpx.HTTPStatusError:
+            except (httpx.HTTPStatusError, scanner_core.ScanAPIError):
                 result = None
         return result, mock_post, mock_sleep
 
@@ -647,7 +660,7 @@ class TestCallAppsecApiTransientRetry:
 
     def test_gives_up_after_max_retries(self):
         result, post, _ = self._call([self._resp(429)] * 4)
-        assert result is None  # HTTPStatusError propagated
+        assert result is None  # ScanAPIError propagated
         assert post.call_count == 4  # first try + 3 retries
 
     def test_nan_retry_after_falls_back_to_backoff(self):
@@ -665,7 +678,6 @@ class TestCallAppsecApiTransientRetry:
 
         try:
             with (
-                patch.object(scanner_core, "APPSEC_API_URL", "https://moose.armis.com/api/v1"),
                 patch("scanner_core.get_auth_header", return_value="Bearer t"),
                 patch("scanner_core.httpx.post", return_value=self._resp(429)) as post,
                 patch("scanner_core.time.sleep", side_effect=abandon),
@@ -681,6 +693,16 @@ class TestCallAppsecApiTransientRetry:
         assert result is None
         assert post.call_count == 1
         sleep.assert_not_called()
+
+    def test_server_error_still_raises_http_status_error(self):
+        import scanner_core
+
+        with (
+            patch("scanner_core.get_auth_header", return_value="Bearer t"),
+            patch("scanner_core.httpx.post", return_value=self._resp(500)),
+        ):
+            with pytest.raises(httpx.HTTPStatusError):
+                scanner_core.call_appsec_api("code")
 
     def test_scan_slots_cap_concurrency(self):
         import threading
@@ -702,7 +724,6 @@ class TestCallAppsecApiTransientRetry:
             return self._resp(200)
 
         with (
-            patch.object(scanner_core, "APPSEC_API_URL", "https://moose.armis.com/api/v1"),
             patch.object(scanner_core, "_SCAN_SLOTS", threading.BoundedSemaphore(2)),
             patch("scanner_core.get_auth_header", return_value="Bearer t"),
             patch("scanner_core.httpx.post", side_effect=fake_post),

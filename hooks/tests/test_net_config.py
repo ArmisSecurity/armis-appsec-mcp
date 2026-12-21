@@ -327,6 +327,21 @@ class TestNetworkEnv:
         assert choice.source == "none"
         assert env == {"NO_PROXY": "user.example"}
 
+    def test_system_fallback_still_pins_bypassed_regional_hosts(self, tmp_path):
+        path = _network_file(tmp_path, "HTTPS_PROXY=http://proxy.corp:8080\n")
+        env: dict[str, str] = {}
+        choice = configure_proxy(
+            API_URL,
+            env,
+            lambda: {"https": "http://sys:3128"},
+            lambda h: h == "eu.example.com",
+            path,
+            _Dialer(up=False),
+            also_hosts=["https://eu.example.com/api/v1"],
+        )
+        assert choice.source == "system"
+        assert env == {"HTTPS_PROXY": "http://sys:3128", "NO_PROXY": "eu.example.com"}
+
     def test_env_proxy_wins_and_the_file_is_not_dialed(self, tmp_path):
         path = _network_file(tmp_path, "HTTPS_PROXY=http://proxy.corp:8080\n")
         env = {"HTTPS_PROXY": "http://mine:1"}

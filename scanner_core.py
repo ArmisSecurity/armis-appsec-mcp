@@ -14,12 +14,13 @@ import os
 import re
 import threading
 import time
-import urllib.parse
 from contextvars import ContextVar
 
 import httpx
 
+from api_host import current_target, require_https
 from auth import get_auth_header, invalidate_auth
+from moose_http import error_detail, retry_after, user_agent
 from net_config import refresh_proxy
 
 logger = logging.getLogger("appsec-mcp")
@@ -28,18 +29,6 @@ logger = logging.getLogger("appsec-mcp")
 # Output formatting constants
 # ---------------------------------------------------------------------------
 SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
-
-_LOCALHOST_HOSTS = {"localhost", "127.0.0.1", "::1"}
-
-# ---------------------------------------------------------------------------
-# API configuration
-# ---------------------------------------------------------------------------
-_API_URLS = {
-    "dev": "https://moose-dev.armis.com/api/v1",
-    "prod": "https://moose.armis.com/api/v1",
-}
-_APPSEC_ENV = os.environ.get("APPSEC_ENV", "prod")
-APPSEC_API_URL = os.environ.get("APPSEC_API_URL", _API_URLS.get(_APPSEC_ENV, _API_URLS["prod"]))
 
 SCAN_MODE = "fast"
 
@@ -115,6 +104,32 @@ def _enter_stage(name: str) -> None:
         stage.set(name)
 
 
+class ScanAPIError(RuntimeError):
+    """The scan API refused the request; the message is written for the agent."""
+
+    def __init__(self, message: str, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _scan_error(response: httpx.Response, url: str) -> ScanAPIError:
+    status = response.status_code
+    detail = error_detail(response)
+    if status == 401:
+        message = (
+            f"Scan API {url} rejected the token after re-authenticating ({detail}). "
+            "The tenant may live in another region; check APPSEC_API_URL."
+        )
+    else:
+        wait = retry_after(response)
+        when = f"retry after {wait}s" if wait else "wait a minute before retrying"
+        message = (
+            f"Scan API {url} is rate limiting this client ({detail}) after "
+            f"{_MAX_TRANSIENT_RETRIES} retries; {when}."
+        )
+    return ScanAPIError(message, status)
+
+
 def call_appsec_api(code: str) -> str:
     """Send code to the AppSec scanning API and return raw LLM response.
 
@@ -124,13 +139,10 @@ def call_appsec_api(code: str) -> str:
     or device login) rather than fail the scan. A second 401 propagates.
 
     HTTP 429/502/503/504 are retried up to ``_MAX_TRANSIENT_RETRIES`` times with
-    backoff, and concurrent calls are capped by ``_SCAN_SLOTS``.
+    backoff, and concurrent calls are capped by ``_SCAN_SLOTS``. A final 401 or
+    429 raises ``ScanAPIError`` carrying the server's detail and trace id.
     """
-    url = f"{APPSEC_API_URL.rstrip('/')}/scan/fast"
-
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" and parsed.hostname not in _LOCALHOST_HOSTS:
-        raise RuntimeError("APPSEC_API_URL must use HTTPS (except localhost).")
+    require_https(current_target().url)
 
     refresh_proxy()
     reauthed = False
@@ -142,6 +154,10 @@ def call_appsec_api(code: str) -> str:
         t_auth = time.monotonic()
         auth_header = get_auth_header()
         logger.info("Auth token ready in %.2fs", time.monotonic() - t_auth)
+        # Resolved after auth: the token just obtained may have revealed the region.
+        target = current_target()
+        url = f"{target.url.rstrip('/')}/scan/fast"
+        require_https(url)
 
         _enter_stage("waiting for a free scan slot")
         with _SCAN_SLOTS:
@@ -151,7 +167,7 @@ def call_appsec_api(code: str) -> str:
             response = httpx.post(
                 url,
                 json={"code": code, "mode": SCAN_MODE},
-                headers={"Authorization": auth_header},
+                headers={"Authorization": auth_header, "User-Agent": user_agent()},
                 timeout=httpx.Timeout(_SCAN_READ_TIMEOUT, connect=_CONNECT_TIMEOUT),
             )
         logger.info(
@@ -177,6 +193,8 @@ def call_appsec_api(code: str) -> str:
             _enter_stage(f"backing off {delay:.0f}s after HTTP {response.status_code}")
             time.sleep(delay)
             continue
+        if response.status_code in (401, 429):
+            raise _scan_error(response, url)
         response.raise_for_status()
         return response.json()["raw_response"]
 
