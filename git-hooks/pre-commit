@@ -41,10 +41,10 @@ STRICT="${APPSEC_HOOK_STRICT:-0}"
 
 fail_open() {
     if [ "$STRICT" = "1" ]; then
-        echo "appsec: STRICT MODE — blocking commit: $1" >&2
+        echo "appsec: STRICT MODE: commit blocked: $1" >&2
         exit 1
     fi
-    echo "appsec: warning — $1 (commit allowed, scan recommended)" >&2
+    echo "appsec: warning: $1 (commit allowed, scan recommended)" >&2
     exit 0
 }
 

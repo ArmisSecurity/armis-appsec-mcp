@@ -64,7 +64,7 @@ def main() -> None:
     try:
         init_auth(APPSEC_API_URL)
     except RuntimeError as e:
-        print(f"appsec: auth failed — {e}", file=sys.stderr)
+        print(f"appsec: auth failed: {e}", file=sys.stderr)
         _report("unavailable", f"sign-in to Armis failed: {e}")
         sys.exit(0)  # fail-open
 
@@ -80,7 +80,7 @@ def main() -> None:
         timeout=10,
     )
     if result.returncode != 0:
-        # Surfaces as "scan failed — … (commit allowed)" via the fail-open catch-all,
+        # Surfaces as "scan failed: ..." via the fail-open catch-all,
         # instead of mistaking a failed `git diff` for "nothing staged".
         raise RuntimeError(f"git diff failed: {result.stderr.decode('utf-8', 'replace').strip()}")
     diff_text = result.stdout.decode("utf-8", errors="replace").strip()
@@ -159,6 +159,6 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as e:
-        print(f"appsec: scan failed — {e} (commit allowed)", file=sys.stderr)
+        print(f"appsec: scan failed: {e}", file=sys.stderr)
         _report("unavailable", f"the scan failed: {e}")
         sys.exit(0)  # fail-open

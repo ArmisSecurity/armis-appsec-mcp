@@ -306,3 +306,5 @@ class TestScanOnCommit:
         stdout, stderr, rc = _run_hook(tmp_path, hook, {"APPSEC_HOOK_STRICT": "1"})
         assert rc == 1
         assert "STRICT MODE" in stderr
+        assert "commit allowed" not in stderr
+        assert stderr.isascii()
