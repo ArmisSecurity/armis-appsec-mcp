@@ -108,7 +108,7 @@ def open_browser(raw_url: str) -> bool:
         return False
 
 
-def _decode_jwt_claims(token: str) -> dict:
+def decode_jwt_claims(token: str) -> dict:
     """Decode (without verifying) a JWT payload into a claims dict.
 
     Signature verification is delegated to the backend, which validates every
@@ -125,6 +125,15 @@ def _decode_jwt_claims(token: str) -> dict:
     except (binascii.Error, ValueError) as e:
         raise ValueError(f"invalid JWT payload encoding: {e}") from e
     return json.loads(payload)
+
+
+def jwt_claim(token: str, name: str) -> object:
+    """One claim from an unverified JWT payload, or None when it is unreadable."""
+    try:
+        claims = decode_jwt_claims(token)
+    except ValueError:
+        return None
+    return claims.get(name) if isinstance(claims, dict) else None
 
 
 class DeviceClient:
@@ -263,7 +272,7 @@ class DeviceClient:
             raise RuntimeError("token response missing access_token")
 
         try:
-            claims = _decode_jwt_claims(access_token)
+            claims = decode_jwt_claims(access_token)
         except (ValueError, json.JSONDecodeError) as e:
             raise RuntimeError(f"failed to parse access token: {e}") from e
 
