@@ -8,6 +8,7 @@ real server.
 import hashlib
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -106,6 +107,7 @@ def test_sso_opt_in_from_dotenv(plugin_dir):
 # A system python that creates a venv whose python is the server stub.
 _VENV_MAKER = """#!/bin/sh
 [ "$1" = -c ] && exit 0
+[ "$1" = -I ] && exit 0
 mkdir -p "$3/bin"
 printf '#!/bin/sh\\nexit 0\\n' > "$3/bin/pip"
 printf '#!/bin/sh\\n[ "$1" = -c ] \\&\\& exit 0\\necho SERVER-STARTED\\n' > "$3/bin/python"
@@ -208,3 +210,57 @@ def test_extensionless_run_entry_point_starts_server(plugin_dir):
     )
     assert r.returncode == 0, r.stderr
     assert "SERVER-STARTED" in r.stdout
+
+
+def _rebuild_with_network_env(plugin_dir, tmp_path, proxy_port):
+    """Rebuild the venv with ~/.armis/network.env naming 127.0.0.1:proxy_port.
+
+    Returns the environment pip ran with.
+    """
+    _force_rebuild(plugin_dir)
+    shutil.copy(os.path.join(_PLUGIN_ROOT, "net_config.py"), plugin_dir / "net_config.py")
+    home = tmp_path / "home"
+    (home / ".armis").mkdir(parents=True)
+    (home / ".armis" / "network.env").write_text(
+        f"HTTPS_PROXY=http://127.0.0.1:{proxy_port}\nNO_PROXY=.corp\n"
+    )
+    pip_env = tmp_path / "pip-env"
+    system_python = f"""#!/bin/sh
+[ "$1" = -c ] && exit 0
+[ "$1" = -I ] && exec "{sys.executable}" "$@"
+mkdir -p "$3/bin"
+printf '#!/bin/sh\\n/usr/bin/env > "{pip_env}"\\n' > "$3/bin/pip"
+printf '#!/bin/sh\\n[ "$1" = -c ] \\&\\& exit 0\\necho SERVER-STARTED\\n' > "$3/bin/python"
+chmod +x "$3/bin/pip" "$3/bin/python"
+"""
+    r = subprocess.run(
+        [shutil.which("bash"), str(plugin_dir / "run.sh")],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"PATH": _isolated_path(tmp_path, {"python3": system_python}), "HOME": str(home)},
+    )
+    assert r.returncode == 0, r.stderr
+    assert "SERVER-STARTED" in r.stdout
+    lines = pip_env.read_text().splitlines()
+    return dict(line.split("=", 1) for line in lines if "=" in line)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only stubs")
+def test_rebuild_installs_through_the_network_env_proxy(plugin_dir, tmp_path):
+    with socket.socket() as proxy:
+        proxy.bind(("127.0.0.1", 0))
+        proxy.listen()
+        port = proxy.getsockname()[1]
+        env = _rebuild_with_network_env(plugin_dir, tmp_path, port)
+    assert env.get("HTTPS_PROXY") == f"http://127.0.0.1:{port}"
+    assert env.get("NO_PROXY") == ".corp"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only stubs")
+def test_rebuild_goes_direct_when_the_network_env_proxy_is_down(plugin_dir, tmp_path):
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+    env = _rebuild_with_network_env(plugin_dir, tmp_path, port)
+    assert "HTTPS_PROXY" not in env

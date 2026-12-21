@@ -21,6 +21,7 @@ import httpx
 from api_host import current_target, require_https
 from auth import get_auth_header, invalidate_auth
 from moose_http import error_detail, retry_after, user_agent
+from net_config import refresh_proxy
 
 logger = logging.getLogger("appsec-mcp")
 
@@ -143,6 +144,7 @@ def call_appsec_api(code: str) -> str:
     """
     require_https(current_target().url)
 
+    refresh_proxy()
     reauthed = False
     transient_retries = 0
     attempt = 0

@@ -144,7 +144,7 @@ chmod 600 "$PLUGIN_DIR/.env"
 | Commit gate (soft) | Native hook | .cursor/rules | instructions | AGENTS.md | — | AGENTS.md | — |
 | /security-scan | Yes | — | — | — | — | — | — |
 
-"Native hook" = PreToolUse hook wired into the client's tool pipeline (blocks the command before it runs, injects a scan instruction). "Git hook" = portable `pre-commit` script (installed via `make install-hooks`). VS Code is the only client without a native hook template.
+"Native hook" = PreToolUse hook wired into the client's tool pipeline (checks the command before it runs). Without a scan pass for the staged changes it scans them itself, like the git hook: HIGH or CRITICAL findings block the commit and are shown to the agent, a clean scan lets it through, and a scan that cannot run (no network, no credentials, MCP server down) lets it through with a warning unless `APPSEC_HOOK_STRICT=1`. "Git hook" = portable `pre-commit` script (installed via `make install-hooks`). VS Code is the only client without a native hook template.
 
 ## Optional: Git Pre-Commit Hook
 
@@ -154,7 +154,7 @@ For a client-agnostic commit gate that works regardless of which AI tool you use
 make install-hooks
 ```
 
-This installs a git pre-commit hook that verifies the scan-pass (stored inside `.git/`, so it never clutters your working tree) before allowing commits. It fails **open** by default (plugin bugs never block developers). Set `APPSEC_HOOK_STRICT=1` for fail-closed behavior.
+This installs a git pre-commit hook that verifies the scan-pass (stored inside `.git/`, so it never clutters your working tree) before allowing commits. Without a valid scan-pass it scans the staged changes itself and blocks the commit on HIGH or CRITICAL findings. When that scan cannot run (no network, no credentials, a plugin problem), the commit is allowed with a warning; set `APPSEC_HOOK_STRICT=1` to block it instead.
 
 To remove: `make uninstall-hooks`
 
@@ -224,7 +224,8 @@ If HIGH/CRITICAL findings are found, the assistant will attempt to fix them. If 
 | `APPSEC_MAX_CONCURRENT_SCANS` | `3` | Scan requests in flight at once (1–16); extra scans wait. Rate-limit (429) and 5xx responses are retried with backoff |
 | `APPSEC_DEBUG` | (unset) | Set to any value to enable debug logging |
 | `APPSEC_TRANSPORT` | `stdio` | MCP transport (`stdio`, `sse`) |
-| `APPSEC_HOOK_STRICT` | (unset) | Set to `1` for fail-closed git hook |
+| `APPSEC_HOOK_STRICT` | (unset) | Set to `1` to block commits the git hook or the agent hooks cannot scan |
+| `APPSEC_HOOK_SELF_SCAN` | (unset) | Set to `0` so the agent hooks never scan by themselves and always ask the agent to run `scan_diff` first |
 | `SSL_CERT_FILE` / `SSL_CERT_DIR` / `REQUESTS_CA_BUNDLE` | (unset) | Explicit CA bundle; overrides the OS certificate store |
 | `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | (unset) | Explicit proxy config; overrides the OS proxy settings |
 
@@ -263,10 +264,20 @@ via `truststore`, so TLS-inspecting proxies such as Zscaler or Netskope work
 without extra setup. CA precedence: `SSL_CERT_FILE` > `SSL_CERT_DIR` >
 `REQUESTS_CA_BUNDLE` > OS store > certifi (used if truststore is unavailable).
 
-With no proxy env vars set, the static system proxy (Windows Internet Options
-registry, macOS System Settings) is used, honoring `NO_PROXY` and the OS bypass
-list. PAC/WPAD auto-config scripts are not evaluated; on such networks set
-`HTTPS_PROXY` explicitly.
+With no proxy env vars set, the server reads `~/.armis/network.env` (written by
+armis-cli's enterprise setup script; `KEY=VALUE` lines, only `HTTPS_PROXY`,
+`HTTP_PROXY` and `NO_PROXY` are read). Its proxy is used only if a TCP
+connection to it succeeds within 1.5 seconds. Otherwise the server carries on
+as if the file were absent, so a laptop away from the office network keeps
+working. Before a scan the server checks again, at most every 30 seconds, and
+switches when the proxy appears or disappears. When `run.sh` has to rebuild
+the server's virtual environment, `pip` uses the file's proxy on the same
+terms. armis-cli reads the same file.
+
+Without that file, the static system proxy (Windows Internet Options registry,
+macOS System Settings) is used, honoring `NO_PROXY` and the OS bypass list.
+PAC/WPAD auto-config scripts are not evaluated; on such networks set
+`HTTPS_PROXY` explicitly, or put it in `~/.armis/network.env`.
 
 ### Logs
 

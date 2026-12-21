@@ -48,7 +48,7 @@ from hash_utils import (
     compute_staged_hash,
     resolve_scan_pass_path,
 )
-from net_config import configure_ca_trust, configure_proxy
+from net_config import configure_ca_trust, configure_proxy, refresh_proxy
 from scan_gate import (
     DIFF_CONTEXT_LINES,
     DIFF_FILTER_ARGS,
@@ -90,16 +90,24 @@ _runtime: dict[str, str] = {
 
 
 def _hook_python_report() -> str:
-    """Which interpreter the commit-gate hooks will pick from PATH, and whether it runs.
+    """Which interpreter the commit-gate hooks will use, and whether it runs.
 
-    Mirrors hooks/find-python.sh: the first python3, then python, in an absolute
-    PATH entry, passing over WindowsApps candidates that don't run (the Microsoft
-    Store stubs), then ``py -3`` (the Windows launcher). Outside WindowsApps the
+    Mirrors hooks/find-python.sh: the plugin's .venv when it has one, else the first
+    python3, then python, in an absolute PATH entry, passing over WindowsApps
+    candidates that don't run (the Microsoft Store stubs), then ``py -3`` (the
+    Windows launcher). Outside WindowsApps the
     hooks take the first match without probing it, so a broken one there (a stale
     pyenv shim) is reported, not skipped. A hook that can't start is a non-blocking
     error in Claude Code, which silently disables the commit gate and the forgery
     guard, so report it.
     """
+    plugin_root = os.environ.get("CLAUDE_PLUGIN_ROOT", _plugin_dir)
+    for venv_python in (
+        os.path.join(plugin_root, ".venv", "bin", "python"),
+        os.path.join(plugin_root, ".venv", "Scripts", "python.exe"),
+    ):
+        if os.path.isfile(venv_python) and os.access(venv_python, os.X_OK):
+            return f"Hook interpreter: the plugin's environment ({venv_python})"
     dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(d)]
     candidates = [
         (n, shutil.which(n, path=d), ["-c", "0"]) for n in ("python3", "python") for d in dirs
@@ -702,6 +710,9 @@ def get_debug_config() -> str:
     )
     lines.append(_hook_python_report())
     lines.append(f"CA source: {_runtime['ca_source']}")
+    refreshed = refresh_proxy()
+    if refreshed is not None:
+        _runtime["proxy"] = refreshed.describe()
     lines.append(f"Proxy: {_runtime['proxy']}")
     lines.append(f"Log file: {_runtime['log_file']}")
     return "\n".join(lines)
@@ -1326,6 +1337,26 @@ def security_review(code: str, language: str = "auto") -> str:
     )
 
 
+def _setup_proxy() -> str:
+    """Apply the proxy settings and describe them for debug_config.
+
+    A failure is logged and the server starts anyway, with the environment's
+    proxy settings as they are.
+    """
+    try:
+        try:
+            target = api_host.current_target()
+        except api_host.RegionConfigError:
+            target = api_host.ApiTarget(api_host.PRIMARY_API_URL, api_host.SOURCE_DEFAULT)
+        return configure_proxy(
+            target.url,
+            also_hosts=() if target.pinned else api_host.REGIONAL_API_URLS,
+        ).describe()
+    except Exception:
+        logger.exception("Proxy setup failed; using the environment's proxy settings as they are")
+        return "setup failed (see the log)"
+
+
 def main() -> None:
     level = logging.DEBUG if os.environ.get("APPSEC_DEBUG") else logging.INFO
     log_file = setup_logging(_plugin_dir, level)
@@ -1339,14 +1370,7 @@ def main() -> None:
     # Before any httpx client exists: every call site builds its client per
     # request and reads the ssl module + env (trust_env) at that point.
     _runtime["ca_source"] = configure_ca_trust()
-    try:
-        startup_target = api_host.current_target()
-    except api_host.RegionConfigError:
-        startup_target = api_host.ApiTarget(api_host.PRIMARY_API_URL, api_host.SOURCE_DEFAULT)
-    _runtime["proxy"] = configure_proxy(
-        startup_target.url,
-        also_hosts=() if startup_target.pinned else api_host.REGIONAL_API_URLS,
-    ).describe()
+    _runtime["proxy"] = _setup_proxy()
 
     version = _plugin_version(os.environ.get("CLAUDE_PLUGIN_ROOT", _plugin_dir))
     lowlevel = getattr(mcp, "_mcp_server", None)

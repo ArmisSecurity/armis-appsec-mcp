@@ -2,9 +2,13 @@
 """Standalone pre-commit scan -- calls the scanner directly, no MCP client needed.
 
 Run via the plugin venv:
-    .venv/bin/python git-hooks/scan-staged.py
+    .venv/bin/python git-hooks/scan-staged.py [--json]
+
+--json adds one line on stdout for the agent hooks' gate:
+{"result": "clean" | "findings" | "truncated" | "nothing" | "unavailable", "detail": "..."}
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -43,6 +47,12 @@ from suppression import (  # noqa: E402
     load_armisignore,
 )
 
+
+def _report(result: str, detail: str = "") -> None:
+    if "--json" in sys.argv[1:]:
+        print(json.dumps({"result": result, "detail": detail}), flush=True)
+
+
 # Mirrors server.scan_diff(staged=True): same shipping rules via scan_gate, so a
 # diff the MCP tool refuses to vouch for cannot earn a pass through this hook.
 
@@ -59,7 +69,8 @@ def main() -> None:
     try:
         init_auth()
     except RuntimeError as e:
-        print(f"appsec: auth failed — {e}", file=sys.stderr)
+        print(f"appsec: auth failed: {e}", file=sys.stderr)
+        _report("unavailable", f"sign-in to Armis failed: {e}")
         sys.exit(0)  # fail-open
 
     # The diff the scanner sees is the same one scan_diff builds (deleted files
@@ -74,13 +85,14 @@ def main() -> None:
         timeout=10,
     )
     if result.returncode != 0:
-        # Surfaces as "scan failed — … (commit allowed)" via the fail-open catch-all,
+        # Surfaces as "scan failed: ..." via the fail-open catch-all,
         # instead of mistaking a failed `git diff` for "nothing staged".
         raise RuntimeError(f"git diff failed: {result.stderr.decode('utf-8', 'replace').strip()}")
     diff_text = result.stdout.decode("utf-8", errors="replace").strip()
     if not diff_text:
         # Nothing staged, or only deletions: scan_diff writes no pass here either.
         print("appsec: no staged changes to scan", file=sys.stderr)
+        _report("nothing")
         sys.exit(0)
 
     diff_text, truncated = clip_diff(diff_text)
@@ -130,16 +142,20 @@ def main() -> None:
     if blocking:
         shown = [f for f in active if (f.get("severity") or "").upper() in ("HIGH", "CRITICAL")]
         shown.extend(f for f in suppressed if (f.get("severity") or "").upper() == "CRITICAL")
-        print(format_findings(shown, filename="staged-diff"), file=sys.stderr)
+        listing = format_findings(shown, filename="staged-diff")
+        print(listing, file=sys.stderr)
         print(
             f"\nappsec: {len(shown)} HIGH/CRITICAL findings. Fix before committing.",
             file=sys.stderr,
         )
+        _report("findings", listing)
         sys.exit(1)
 
     if truncated:
+        _report("truncated")
         sys.exit(0)  # scanned clean, but no pass: see the warning above
     print("appsec: scan clean. scan-pass written.", file=sys.stderr)
+    _report("clean")
 
     sys.exit(0)
 
@@ -148,5 +164,6 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as e:
-        print(f"appsec: scan failed — {e} (commit allowed)", file=sys.stderr)
+        print(f"appsec: scan failed: {e}", file=sys.stderr)
+        _report("unavailable", f"the scan failed: {e}")
         sys.exit(0)  # fail-open

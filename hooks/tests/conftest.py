@@ -230,3 +230,21 @@ def _isolated_api_host(monkeypatch):
     api_host.reset()
     yield
     api_host.reset()
+
+
+@pytest.fixture(autouse=True)
+def _no_network_env(monkeypatch, tmp_path_factory):
+    """Keep the developer's ~/.armis/network.env out of every test."""
+    if _PLUGIN_DIR not in sys.path:
+        sys.path.insert(0, _PLUGIN_DIR)
+    import net_config
+
+    missing = str(tmp_path_factory.getbasetemp() / "no-network.env")
+    monkeypatch.setattr(net_config, "default_network_env_path", lambda: missing)
+    monkeypatch.setattr(net_config, "_network_env", None)
+
+
+@pytest.fixture(autouse=True)
+def _no_self_scan(monkeypatch):
+    """Gate tests check the deny path; scanning in the hook is tested on its own."""
+    monkeypatch.setenv("APPSEC_HOOK_SELF_SCAN", "0")

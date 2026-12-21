@@ -7,8 +7,10 @@ Each adapter handles its own stdin/stdout JSON format; this module provides
 the client-agnostic decision logic.
 """
 
+import json
 import os
 import re
+import subprocess
 import sys
 from typing import NamedTuple
 
@@ -29,8 +31,8 @@ from hash_utils import (  # noqa: E402
 
 
 class GateResult(NamedTuple):
-    decision: str  # "allow" | "deny"
-    system_message: str  # scan instruction (empty string if allow)
+    decision: str  # "allow" | "warn" (allowed, with a message for the user) | "deny"
+    system_message: str  # scan instruction or warning (empty string if allow)
 
 
 # ---------------------------------------------------------------------------
@@ -62,7 +64,7 @@ class GateResult(NamedTuple):
 #                   NON-dash (`[^-\s]\S*`): this removes the parse ambiguity that
 #                   let an all-dash run (`git -x -x … -x`) be partitioned in
 #                   exponentially many ways (catastrophic backtracking / ReDoS —
-#                   `check_gate` could blow past the hook's 10s timeout, and a
+#                   `check_gate` could blow past the hook's time limit, and a
 #                   timed-out gate fails open → unscanned commit). With non-dash
 #                   values each token has exactly one parse, so matching is
 #                   linear while real `-C /repo` / `--git-dir /d` still match.
@@ -219,7 +221,7 @@ _SCAN_PASS_WRITE_PATTERN = re.compile(
     #    Anchor the assignment start (`(?:^|[\s;&|(])`) so `\w*` cannot begin at
     #    every interior word-char — an unanchored `[A-Za-z_]\w*=` backtracks
     #    quadratically on a long word-char token (a benign 60K-char arg blew the
-    #    hook's 10s timeout); anchoring keeps it linear with identical matches.
+    #    hook's time limit); anchoring keeps it linear with identical matches.
     rf"|(?:^|[\s;&|(])[A-Za-z_]\w*={_SP_PATH}{_SCAN_PASS_NAMES}\b"
     #    PowerShell: `$f = '.git\armis-scan-pass'` (`$`-prefixed, spaces allowed).
     rf"|(?:^|[\s;&|(])\$[\w:]+\s*=\s*{_SP_PATH}{_SCAN_PASS_NAMES}\b"
@@ -978,6 +980,7 @@ def check_gate(cmd: str) -> GateResult:
     # (`git add -A && git commit … && git push`): the push branch only checks
     # that a pass exists, which would wave through an unscanned commit.
     base = os.getcwd()
+    warnings: list[str] = []
     if _is_commit(cmd):
         problem = _index_changing_commit(cmd)
         if problem:
@@ -986,8 +989,13 @@ def check_gate(cmd: str) -> GateResult:
         if isinstance(work_dirs, str):
             return GateResult("deny", build_work_dir_message(work_dirs))
         for work_dir in work_dirs or [base]:
-            if not _has_matching_scan_pass(work_dir):
-                return GateResult("deny", _system_message_for(cmd, work_dir))
+            if _has_matching_scan_pass(work_dir):
+                continue
+            result = _unscanned_commit_result(cmd, work_dir)
+            if result.decision == "deny":
+                return result
+            if result.decision == "warn":
+                warnings.append(result.system_message)
 
     if _is_push_or_pr(cmd):
         work_dirs = _git_work_dirs(cmd, "push", base)
@@ -998,7 +1006,95 @@ def check_gate(cmd: str) -> GateResult:
             if not _has_scan_pass_for_push(work_dir):
                 return GateResult("deny", _system_message_for(cmd, work_dir))
 
+    if warnings:
+        return GateResult("warn", "\n".join(warnings))
     return GateResult("allow", "")
+
+
+# ---------------------------------------------------------------------------
+# Scanning in the hook
+# ---------------------------------------------------------------------------
+#
+# Without a scan pass the gate scans the staged changes itself, with the git
+# hook's scanner, so a commit is judged the same way whether the agent ran
+# scan_diff, the MCP server is down, or the Armis API is unreachable: findings
+# block, a clean scan writes the pass, and a scan that can't run lets the
+# commit through with a warning (APPSEC_HOOK_STRICT=1 blocks it).
+
+_SELF_SCAN_TIMEOUT_SECONDS = 100  # under the 120s hook limit in hooks.json
+_MAX_FINDINGS_CHARS = 6000
+
+
+def _plugin_python() -> str | None:
+    for parts in ((".venv", "bin", "python"), (".venv", "Scripts", "python.exe")):
+        path = os.path.join(_plugin_root_dir, *parts)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _scan_staged(work_dir: str) -> tuple[str, str]:
+    """Scan ``work_dir``'s staged changes: (result, detail), as scan-staged.py --json."""
+    python = _plugin_python()
+    script = os.path.join(_plugin_root_dir, "git-hooks", "scan-staged.py")
+    if not python or not os.path.isfile(script):
+        return "unavailable", "the plugin's Python environment is missing"
+    try:
+        proc = subprocess.run(
+            [python, script, "--json"],
+            cwd=work_dir,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=_SELF_SCAN_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return "unavailable", f"the scan took longer than {_SELF_SCAN_TIMEOUT_SECONDS}s"
+    except OSError as e:
+        return "unavailable", f"the scanner could not start: {e}"
+    lines = proc.stdout.decode("utf-8", errors="replace").strip().splitlines()
+    try:
+        report = json.loads(lines[-1])
+        return str(report["result"]), str(report.get("detail") or "")
+    except (IndexError, ValueError, KeyError, TypeError):
+        return "unavailable", f"the scanner gave no result (exit {proc.returncode})"
+
+
+def _strict() -> bool:
+    return os.environ.get("APPSEC_HOOK_STRICT", "0") == "1"
+
+
+def _unscanned_commit_result(cmd: str, work_dir: str) -> GateResult:
+    """Decide a commit in ``work_dir`` that has no scan pass for its staged changes."""
+    if os.environ.get("APPSEC_HOOK_SELF_SCAN") == "0":
+        return GateResult("deny", _system_message_for(cmd, work_dir))
+    result, detail = _scan_staged(work_dir)
+    if result == "clean" and _has_matching_scan_pass(work_dir):
+        return GateResult("allow", "")
+    if result == "findings":
+        if len(detail) > _MAX_FINDINGS_CHARS:
+            detail = detail[:_MAX_FINDINGS_CHARS] + "\n..."
+        return GateResult(
+            "deny",
+            "BLOCKED: the Armis scan of the staged changes found HIGH/CRITICAL issues:\n"
+            f"{detail}\n\n" + _system_message_for(cmd, work_dir),
+        )
+    if result == "unavailable":
+        if _strict():
+            return GateResult(
+                "deny",
+                f"BLOCKED: the staged changes could not be scanned ({detail}), and "
+                "APPSEC_HOOK_STRICT=1 blocks commits that cannot be scanned. Tell the "
+                "user, so they can fix the Armis connection or sign-in.",
+            )
+        return GateResult(
+            "warn",
+            f"Armis: the staged changes could not be scanned ({detail}), so this "
+            "commit was allowed without a scan. Set APPSEC_HOOK_STRICT=1 to block "
+            "commits that cannot be scanned.",
+        )
+    # truncated, nothing staged, or a clean scan whose pass doesn't match:
+    # the agent's own scan_diff (and approve_findings) path decides.
+    return GateResult("deny", _system_message_for(cmd, work_dir))
 
 
 def _system_message_for(cmd: str, work_dir: str) -> str:
