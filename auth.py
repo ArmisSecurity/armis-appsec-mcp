@@ -25,7 +25,6 @@ import datetime
 import json
 import logging
 import os
-import threading
 import time
 from email.utils import parsedate_to_datetime
 
@@ -33,7 +32,9 @@ import httpx
 
 import api_host
 from device_auth import jwt_claim
+from moose_http import error_detail, retry_after, user_agent
 from shared_cache_auth import SharedCacheAuth
+from single_flight import SingleFlight
 from token_cache import issuer_from_api_url
 
 __all__ = [
@@ -80,8 +81,11 @@ def _warn_clock_skew(response: httpx.Response) -> None:
 class JWTAuth:
     """In-memory JWT token manager.
 
-    Token state is guarded by a lock: a timed-out scan leaves its worker thread
-    running, so a retry can overlap with it.
+    Thread-safe: concurrent ``get_header`` calls are coalesced into a single
+    ``exchange()`` by ``single_flight.SingleFlight``, which also documents why
+    (N threads reach this object per scan batch, and N POSTs to
+    ``/auth/token`` trip its rate limiter). A timed-out scan leaves its worker
+    thread running, so a retry can overlap with it the same way.
     """
 
     def __init__(self, api_url: str | None, client_id: str):
@@ -90,7 +94,8 @@ class JWTAuth:
         self._client_id = client_id
         self._token: str | None = None
         self._expires_at: float = 0.0  # epoch seconds
-        self._lock = threading.RLock()
+        # Coalesces concurrent exchanges and guards _token/_expires_at.
+        self._flight = SingleFlight()
 
     # ------------------------------------------------------------------
     # Token lifecycle
@@ -127,13 +132,12 @@ class JWTAuth:
                     "client_secret": client_secret,
                     "region": target.region or None,
                 },
+                headers={"User-Agent": user_agent()},
                 timeout=30.0,
             )
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
-            if e.response.status_code == 401:
-                raise RuntimeError("Authentication failed: invalid client_id/client_secret") from e
-            raise RuntimeError(f"Authentication failed: HTTP {e.response.status_code}") from e
+            raise RuntimeError(_exchange_error(e.response, url)) from e
         except httpx.TimeoutException as e:
             raise RuntimeError("Authentication failed: connection timeout") from e
         except Exception as e:
@@ -181,11 +185,20 @@ class JWTAuth:
         return self._token is not None and time.time() < self._expires_at - _REFRESH_BUFFER_SECONDS
 
     def get_header(self) -> str:
-        """Return 'Bearer <token>', exchanging/refreshing if needed."""
-        with self._lock:
-            if not self._is_valid():
-                self.exchange()
+        """Return 'Bearer <token>', exchanging/refreshing if needed.
+
+        Concurrent callers share one exchange, and one failure -- see
+        ``single_flight.SingleFlight``.
+        """
+
+        def cached() -> str | None:
+            return f"Bearer {self._token}" if self._is_valid() else None
+
+        def exchange_once() -> str:
+            self.exchange()
             return f"Bearer {self._token}"
+
+        return self._flight.run(cached, exchange_once)
 
     def invalidate(self, header: str = "") -> None:
         """Drop the cached token so the next call re-exchanges credentials.
@@ -195,11 +208,14 @@ class JWTAuth:
         that was rejected) is given and the cached token has since changed, a
         late 401 from an abandoned scan must not wipe the newer token.
         """
-        with self._lock:
+        with self._flight.lock:
             if header and header != f"Bearer {self._token}":
                 return
             self._token = None
             self._expires_at = 0.0
+        # A 401 is new information: let the next caller attempt again rather
+        # than inherit the previous attempt's error.
+        self._flight.clear_error()
 
     # ------------------------------------------------------------------
     # JWT payload parsing
@@ -238,13 +254,27 @@ class JWTAuth:
 
     def status(self) -> str:
         """Human-readable token status."""
-        if self._token is None:
-            return "not yet exchanged"
-        remaining = self._expires_at - time.time()
+        with self._flight.lock:
+            if self._token is None:
+                return "not yet exchanged"
+            remaining = self._expires_at - time.time()
         if remaining <= 0:
             return "expired"
         minutes = int(remaining / 60)
         return f"valid, expires in {minutes}m"
+
+
+def _exchange_error(response: httpx.Response, url: str) -> str:
+    status = response.status_code
+    detail = error_detail(response)
+    if status == 401:
+        hint = "check ARMIS_CLIENT_ID / ARMIS_CLIENT_SECRET"
+        return f"Authentication failed: invalid client_id/client_secret ({detail}); {hint}."
+    if status == 429:
+        wait = retry_after(response)
+        when = f"retry after {wait}s" if wait else "retry in a minute"
+        return f"Authentication failed: rate limited by {url} ({detail}); {when}."
+    return f"Authentication failed: {detail}"
 
 
 # ======================================================================
