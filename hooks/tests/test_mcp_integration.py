@@ -561,3 +561,12 @@ class TestRunGitDiffIntegration:
         assert "new.py" in diff
         assert "print('hello')" in diff
         assert truncated is False
+
+
+def test_a_failing_proxy_setup_does_not_stop_the_server(monkeypatch, caplog):
+    def broken(_api_url):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(server, "configure_proxy", broken)
+    assert server._setup_proxy() == "setup failed (see the log)"
+    assert "Proxy setup failed" in caplog.text

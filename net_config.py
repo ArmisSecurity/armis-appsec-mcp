@@ -319,14 +319,15 @@ def read_network_env(path: str) -> dict[str, str]:
 
     Blank lines, ``#`` comments, an ``export`` prefix and quotes are accepted;
     keys other than ``NETWORK_ENV_KEYS`` are ignored. A missing file gives
-    ``{}``; an unreadable or malformed one is logged and also gives ``{}``.
+    ``{}``; an unreadable, non-UTF-8 or malformed one is logged and also gives
+    ``{}``.
     """
     try:
         with open(path, encoding="utf-8-sig") as f:
             lines = f.read().splitlines()
     except FileNotFoundError:
         return {}
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         logger.warning("Ignoring %s: %s", path, e)
         return {}
     out: dict[str, str] = {}

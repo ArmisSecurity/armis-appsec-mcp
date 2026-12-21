@@ -1332,6 +1332,19 @@ def security_review(code: str, language: str = "auto") -> str:
     )
 
 
+def _setup_proxy() -> str:
+    """Apply the proxy settings and describe them for debug_config.
+
+    A failure is logged and the server starts anyway, with the environment's
+    proxy settings as they are.
+    """
+    try:
+        return configure_proxy(APPSEC_API_URL).describe()
+    except Exception:
+        logger.exception("Proxy setup failed; using the environment's proxy settings as they are")
+        return "setup failed (see the log)"
+
+
 def main() -> None:
     level = logging.DEBUG if os.environ.get("APPSEC_DEBUG") else logging.INFO
     log_file = setup_logging(_plugin_dir, level)
@@ -1345,7 +1358,7 @@ def main() -> None:
     # Before any httpx client exists: every call site builds its client per
     # request and reads the ssl module + env (trust_env) at that point.
     _runtime["ca_source"] = configure_ca_trust()
-    _runtime["proxy"] = configure_proxy(APPSEC_API_URL).describe()
+    _runtime["proxy"] = _setup_proxy()
 
     version = _plugin_version(os.environ.get("CLAUDE_PLUGIN_ROOT", _plugin_dir))
     lowlevel = getattr(mcp, "_mcp_server", None)

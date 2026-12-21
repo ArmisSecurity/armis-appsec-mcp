@@ -418,6 +418,17 @@ class TestUsableNetworkEnv:
 
 
 class TestNetworkEnvParsing:
+    def test_utf16_file_is_ignored(self, tmp_path, caplog):
+        path = tmp_path / "network.env"
+        path.write_bytes("HTTPS_PROXY=http://proxy.corp:8080\r\n".encode("utf-16"))
+        assert net_config.read_network_env(str(path)) == {}
+        assert "Ignoring" in caplog.text
+        env: dict[str, str] = {}
+        choice = configure_proxy(
+            API_URL, env, _no_system_proxy, _never_bypass, str(path), _Dialer(up=True)
+        )
+        assert choice.source == "none" and "HTTPS_PROXY" not in env
+
     def test_quotes_bom_crlf_and_case(self, tmp_path):
         path = tmp_path / "network.env"
         path.write_bytes(
