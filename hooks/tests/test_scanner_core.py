@@ -667,7 +667,7 @@ class TestCallAppsecApiTransientRetry:
         ):
             try:
                 result = scanner_core.call_appsec_api("code")
-            except (httpx.HTTPStatusError, scanner_core.ScanAPIError):
+            except scanner_core.ScanAPIError:
                 result = None
         return result, mock_post, mock_sleep
 
@@ -751,15 +751,26 @@ class TestCallAppsecApiTransientRetry:
         assert post.call_count == 1
         sleep.assert_not_called()
 
-    def test_server_error_still_raises_http_status_error(self):
+    def test_server_error_raises_scan_api_error(self):
         import scanner_core
 
         with (
             patch("scanner_core.get_auth_header", return_value="Bearer t"),
             patch("scanner_core.httpx.post", return_value=self._resp(500)),
         ):
-            with pytest.raises(httpx.HTTPStatusError):
+            with pytest.raises(scanner_core.ScanAPIError, match="HTTP 500"):
                 scanner_core.call_appsec_api("code")
+
+    def test_server_error_shows_the_api_explanation(self):
+        import scanner_core
+
+        reply = httpx.Response(500, json={"detail": "Scan incomplete: the reply was cut off."})
+        with (
+            patch("scanner_core.get_auth_header", return_value="Bearer t"),
+            patch("scanner_core.httpx.post", return_value=reply),
+            pytest.raises(scanner_core.ScanAPIError, match="Scan incomplete.*Do not treat"),
+        ):
+            scanner_core.call_appsec_api("x")
 
     def test_scan_slots_cap_concurrency(self):
         import threading
@@ -870,7 +881,8 @@ class TestRequestPacing:
         assert sent[-1] == sent[0]
 
     def test_retries_count_towards_the_limit(self, clock):
-        sent = self._scan(clock, 40, responses=[(429, {"Retry-After": "1"}), (503, {})] * 5)
+        flaky = [(429, {"Retry-After": "1"}), (503, {}), (200, {})] * 5
+        sent = self._scan(clock, 40, responses=flaky)
         assert self._busiest_minute(sent) == 29
 
     def test_waiting_scan_stops_when_abandoned(self, clock):

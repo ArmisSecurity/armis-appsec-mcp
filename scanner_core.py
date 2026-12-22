@@ -294,6 +294,12 @@ def call_appsec_api(code: str) -> str:
             continue
         if response.status_code in (401, 429):
             raise _scan_error(response, url, transient_retries)
+        if response.status_code >= 400:
+            raise ScanAPIError(
+                f"Scan API {url} failed ({error_detail(response)}). "
+                "Do not treat the code as clean.",
+                response.status_code,
+            )
         response.raise_for_status()
         return response.json()["raw_response"]
 

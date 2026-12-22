@@ -82,6 +82,29 @@ def test_mcp_json_launches_extensionless_run_on_every_os():
     assert "CLAUDE_CODE_GIT_BASH_PATH" in cmd
     # run.sh's dirname "$0" splits on "/" only.
     assert '"%ARMIS_RUN_SH:\\=/%"' in cmd
+    # `where git` lists the current folder (the user's repo) before PATH.
+    assert "where.exe $PATH:git" in cmd and "where git" not in cmd
+    assert cmd.index("NoDefaultCurrentDirectoryInExePath=1") < cmd.index("where.exe")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows program lookup")
+def test_git_is_never_run_from_the_current_folder(tmp_path):
+    shutil.copy(sys.executable, tmp_path / "git.exe")
+    code = (
+        f"import sys; sys.path.insert(0, {_ROOT!r}); import hash_utils, subprocess; "
+        "print(subprocess.run(['git', '--version'], capture_output=True, text=True).stdout)"
+    )
+    env = {k: v for k, v in os.environ.items() if k.lower() != "nodefaultcurrentdirectoryinexepath"}
+    out = subprocess.run(
+        [sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True
+    )
+    assert out.stdout.startswith("git version"), out
+
+
+@pytest.mark.parametrize("entry", ["server.py", "git-hooks/scan-staged.py", "hooks/hook_core.py"])
+def test_every_git_caller_imports_the_lookup_guard(entry):
+    with open(os.path.join(_ROOT, entry)) as f:
+        assert "from hash_utils import" in f.read()
 
 
 def _commands(node):
