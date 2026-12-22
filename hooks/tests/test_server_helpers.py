@@ -89,11 +89,17 @@ class TestReadAndValidateFile:
         with pytest.raises(Exception, match="empty"):
             server.read_and_validate_file(str(f))
 
-    def test_truncation(self, tmp_path):
-        f = tmp_path / "huge.py"
-        f.write_text("x" * 100_000)
+    def test_at_the_scan_limit(self, tmp_path):
+        f = tmp_path / "limit.py"
+        f.write_text("x" * server._MAX_CODE_CHARS)
         code, _, _ = server.read_and_validate_file(str(f))
         assert len(code) == server._MAX_CODE_CHARS
+
+    def test_over_the_scan_limit(self, tmp_path):
+        f = tmp_path / "huge.py"
+        f.write_text("x" * (server._MAX_CODE_CHARS + 1))
+        with pytest.raises(server.ToolError, match="too large to scan.*armis-cli scan repo"):
+            server.read_and_validate_file(str(f))
 
     def test_blocked_path(self):
         with pytest.raises(Exception, match="outside allowed"):

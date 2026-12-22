@@ -47,3 +47,5 @@ real vulnerability.
 - NEVER call `approve_findings` without explicit user consent
 - Always scan BEFORE committing, not after
 - If a scan fails (API error, timeout), inform the user but do not block their work
+- Never report an "incomplete" or `[PARTIAL SCAN]` result as clean: some of the code was not scanned
+- When a tool suggests `armis-cli scan repo` as a fallback, ask the user before running it

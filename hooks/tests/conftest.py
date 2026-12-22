@@ -77,6 +77,14 @@ def pytest_report_teststatus(report, config):
         _repair_dangling_cwd()
 
 
+@pytest.fixture(autouse=True)
+def _fresh_request_pacer():
+    """Scans in one test must not count towards the next test's rate limit."""
+    import scanner_core
+
+    scanner_core._PACER.reset()
+
+
 @pytest.fixture
 def isolated_server_scan_pass(tmp_path, monkeypatch):
     """Redirect server.py's scan-pass writes into tmp_path for in-process tests.

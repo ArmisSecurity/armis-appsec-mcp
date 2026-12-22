@@ -58,7 +58,9 @@ from scan_gate import (
     write_or_clear_scan_pass,
 )
 from scanner_core import (
+    CLI_FALLBACK,
     MAX_CONCURRENT_SCANS,
+    ScanAPIBusyError,
     ScanStage,
     build_diff_line_map,
     call_appsec_api,
@@ -281,6 +283,8 @@ async def _call_api(code: str, ctx: Context | None) -> str:
         pending = get_pending_signin()
         if pending:
             msg += f" {pending} Then retry the scan."
+        else:
+            msg += f" {CLI_FALLBACK}"
         raise ScanTimeoutError(msg) from None
     finally:
         stage.abandoned = True  # an orphaned worker must not keep retrying
@@ -310,15 +314,13 @@ async def _run_scan(
     """
     t0 = time.monotonic()
     try:
-        raw = await _call_api(code, ctx)
+        findings = parse_findings(await _call_api(code, ctx))
     except ScanTimeoutError:
         raise
     except RuntimeError as e:
         raise ToolError(str(e)) from e
     except Exception as e:
         raise ToolError(f"Scan failed: {e}") from e
-
-    findings = parse_findings(raw)
 
     # Apply .armisignore suppression
     if config is None:
@@ -521,11 +523,19 @@ def _validate_file_path(file_path: str) -> str:
 # ---------------------------------------------------------------------------
 # Testable sync helpers (extracted from MCP tools for unit testing)
 # ---------------------------------------------------------------------------
+def _reject_oversized(code: str, name: str) -> None:
+    if len(code) > _MAX_CODE_CHARS:
+        raise ToolError(
+            f"{name} is too large to scan ({len(code):,} characters; the limit is "
+            f"{_MAX_CODE_CHARS:,}). Nothing was scanned. {CLI_FALLBACK}"
+        )
+
+
 def read_and_validate_file(file_path: str) -> tuple[str, str, str]:
     """Read and validate a file for scanning. Returns (code, filename, resolved_path).
 
     Performs: path validation, existence check, size check, binary detection,
-    empty check, and truncation. Raises ToolError on failure.
+    empty check, and the scan size limit. Raises ToolError on failure.
     """
     resolved = _validate_file_path(file_path)
 
@@ -556,9 +566,7 @@ def read_and_validate_file(file_path: str) -> tuple[str, str, str]:
     if not code.strip():
         raise ToolError(f"File '{file_path}' is empty -- nothing to scan.")
 
-    if len(code) > _MAX_CODE_CHARS:
-        code = code[:_MAX_CODE_CHARS]
-        logger.warning("Truncated %s to %d chars", file_path, _MAX_CODE_CHARS)
+    _reject_oversized(code, f"File '{file_path}'")
 
     return code, os.path.basename(file_path), resolved
 
@@ -741,9 +749,7 @@ async def scan_code(
         A formatted report of any vulnerabilities found, including CWE IDs,
         severity, affected lines, and explanations.
     """
-    if len(code) > _MAX_CODE_CHARS:
-        code = code[:_MAX_CODE_CHARS]
-        logger.warning("Truncated code input to %d chars", _MAX_CODE_CHARS)
+    _reject_oversized(code, f"Code '{filename}'")
 
     if ctx:
         await ctx.info(f"Scanning {filename} ({len(code)} chars)")
@@ -863,7 +869,8 @@ async def scan_files(
 
     Each file is scanned exactly like ``scan_file``, one after another. A file
     that fails (missing, binary, blocked path, API error) is reported inline and
-    does not stop the rest.
+    does not stop the rest, unless the scan API is rate limiting or timing out:
+    then the remaining files are reported as skipped.
 
     Args:
         file_paths: Absolute paths to scan (at most 20 per call).
@@ -875,7 +882,8 @@ async def scan_files(
         raise ToolError("file_paths must contain at least one path.")
     if len(file_paths) > _MAX_SCAN_FILES:
         raise ToolError(
-            f"Too many files ({len(file_paths)}); scan at most {_MAX_SCAN_FILES} per call."
+            f"Too many files ({len(file_paths)}); scan at most {_MAX_SCAN_FILES} per call. "
+            f"Nothing was scanned. {CLI_FALLBACK}"
         )
 
     reports: list[str] = []
@@ -903,6 +911,13 @@ async def scan_files(
             except Exception as e:
                 logger.warning("scan_files: %s failed: %s", file_path, e)
                 reports.append(f"SCAN {os.path.basename(file_path)}: ERROR {e}")
+                if isinstance(e.__cause__, ScanAPIBusyError):
+                    reports.extend(
+                        f"SCAN {os.path.basename(p)}: SKIPPED (the scan API is rate limiting "
+                        "or timing out)"
+                        for p in file_paths[index:]
+                    )
+                    break
     finally:
         _in_batch.reset(batch_token)
     return "\n\n".join(reports)
@@ -978,6 +993,12 @@ async def scan_diff(
         diff_text = filter_diff_excluded_paths(diff_text, config, git_root)
         if not diff_text.strip():
             report = f"SCAN {label}: all changed files excluded by .armisignore"
+            if truncated:
+                report = (
+                    f"SCAN {label} [PARTIAL SCAN]: the diff exceeded {_MAX_CODE_CHARS} chars; "
+                    "the files in the first part are excluded by .armisignore and the rest "
+                    f"was NOT scanned. {CLI_FALLBACK}"
+                )
             await asyncio.to_thread(
                 _cache_scan,
                 report,
@@ -995,13 +1016,11 @@ async def scan_diff(
 
     t0 = time.monotonic()
     try:
-        raw = await _call_api(diff_text, ctx)
+        findings = parse_findings(await _call_api(diff_text, ctx))
     except RuntimeError as e:
         raise ToolError(str(e)) from e
     except Exception as e:
         raise ToolError(f"Scan failed: {e}") from e
-
-    findings = parse_findings(raw)
 
     # Apply .armisignore suppression
     active, suppressed, suppression_summary = apply_suppressions(findings, config)
@@ -1027,6 +1046,7 @@ async def scan_diff(
         line_map=line_map,
         changed_files=changed_files,
         suppression_summary=suppression_summary,
+        partial=truncated,
     )
     await asyncio.to_thread(
         _cache_scan,
@@ -1054,7 +1074,7 @@ async def scan_diff(
     # diff is un-scannable but is mostly already-landed upstream code, so
     # splitting isn't the right move — the developer can't split a merge. The
     # in-band escape is an explicit human approve_findings.
-    if truncated and (bool(ref) or staged):
+    if truncated:
         if require_approval:
             warning = (
                 f"WARNING: this is a MERGE/REBASE in progress and its diff exceeded "
@@ -1066,12 +1086,17 @@ async def scan_diff(
                 "approve_findings(reason='<why>'). Do NOT approve on the agent's own "
                 "initiative — wait for the user to say so."
             )
+        elif not (ref or staged):
+            warning = (
+                f"WARNING: diff exceeded {_MAX_CODE_CHARS} chars and was truncated; "
+                f"only the first part was scanned. {CLI_FALLBACK}"
+            )
         else:
             warning = (
                 f"WARNING: diff exceeded {_MAX_CODE_CHARS} chars and was truncated; "
                 "only the first part was scanned. This scan CANNOT authorize a commit "
                 "(no scan-pass written). Split your changes into smaller commits and "
-                "re-scan each."
+                f"re-scan each. {CLI_FALLBACK}"
             )
         logger.warning(warning)
         if ctx:
