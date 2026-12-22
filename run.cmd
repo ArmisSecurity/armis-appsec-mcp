@@ -1,7 +1,7 @@
 @echo off
 rem Windows launcher for run.sh. Finds Git for Windows' bash.exe (not WSL's) and hands over.
 setlocal EnableExtensions
-rem Find programs on PATH only, never in the current folder (often the repo being scanned).
+rem Resolve programs from PATH only.
 set "NoDefaultCurrentDirectoryInExePath=1"
 set "ARMIS_BASH="
 if defined CLAUDE_CODE_GIT_BASH_PATH if exist "%CLAUDE_CODE_GIT_BASH_PATH%" set "ARMIS_BASH=%CLAUDE_CODE_GIT_BASH_PATH%"

@@ -11,9 +11,7 @@ import subprocess
 
 logger = logging.getLogger("appsec-mcp")
 
-# Windows looks for a program in the current folder before PATH, and that folder is
-# often the scanned repo. This makes `git` resolve from PATH only, here and in every
-# module that imports this one; other systems ignore it.
+# Windows: resolve `git` from PATH only, here and in every module that imports this one.
 os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
 
 _MAX_DIFF_BYTES = 50 * 1024 * 1024  # 50 MB — safety limit for hashing
