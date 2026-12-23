@@ -45,10 +45,10 @@ The MCP server is named `scanner`. All tools are prefixed `mcp__scanner__`.
   to compute the diff itself, so the server does it.
 
 **`mcp__scanner__scan_code`**
-- `code` (string, required): The source code to scan. Truncated at 90,000 characters.
+- `code` (string, required): The source code to scan. Over 90,000 characters is an error.
 - `filename` (string, optional): Filename for context (e.g. `"auth.py"`). Defaults to `"snippet"`.
 
-Note: `scan_file` and `scan_code` both silently truncate input at 90,000 characters. For very large files, consider using `scan_diff` on specific changes instead.
+Note: `scan_file` and `scan_code` return an error for input over 90,000 characters; nothing is scanned. `scan_diff` scans the first 90,000 characters and marks the result `[PARTIAL SCAN]`; never report that as clean. For these, for more than 20 files, and when scans are still rate limited or timing out after retries, ask the user before running `armis-cli scan repo` as a fallback. An error saying the scan is incomplete also means the code is unscanned, not clean.
 
 ### Resource
 

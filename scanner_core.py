@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from contextvars import ContextVar
 
 import httpx
@@ -31,6 +32,11 @@ logger = logging.getLogger("appsec-mcp")
 SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
 
 SCAN_MODE = "fast"
+
+CLI_FALLBACK = (
+    "To scan it anyway, ask the user whether to run `armis-cli scan repo` instead; "
+    "do not run it without their approval."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -80,8 +86,70 @@ _SCAN_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_SCANS)
 # Transient statuses worth retrying with backoff. 401 has its own re-auth retry.
 _RETRY_STATUSES = frozenset({429, 502, 503, 504})
 _MAX_TRANSIENT_RETRIES = 3
+# A timed-out request already waited up to 120s, so it gets fewer retries.
+_MAX_TIMEOUT_RETRIES = 1
 _BACKOFF_BASE_SECONDS = 2.0
-_MAX_BACKOFF_SECONDS = 20.0
+# The API counts scans per minute, so a longer Retry-After isn't worth waiting out.
+_MAX_RETRY_AFTER_SECONDS = 60.0
+
+# The API allows 30 scans per minute per client IP; stay under it.
+_MAX_SCANS_PER_WINDOW = 29
+_RATE_WINDOW_SECONDS = 60.0
+
+
+class RequestPacer:
+    """Allows ``limit`` requests in any ``window`` seconds, across threads.
+
+    A request counts from ``reserve()`` until ``window`` seconds after
+    ``release()``. The API counts it when it arrives, which is somewhere in
+    between, so timing from the send would let a slow request and a fast later
+    one land in the same window.
+    """
+
+    def __init__(self, limit: int, window: float) -> None:
+        self._limit = limit
+        self._window = window
+        self._in_flight = 0
+        self._finished: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def reserve(self) -> float:
+        """Book a request and return 0, or return the seconds to wait before asking again."""
+        with self._lock:
+            now = time.monotonic()
+            while self._finished and now - self._finished[0] >= self._window:
+                self._finished.popleft()
+            if self._in_flight + len(self._finished) < self._limit:
+                self._in_flight += 1
+                return 0.0
+            if self._finished:
+                return self._window - (now - self._finished[0])
+            return 1.0
+
+    def release(self) -> None:
+        with self._lock:
+            self._in_flight -= 1
+            self._finished.append(time.monotonic())
+
+    def reset(self) -> None:
+        with self._lock:
+            self._in_flight = 0
+            self._finished.clear()
+
+
+_PACER = RequestPacer(_MAX_SCANS_PER_WINDOW, _RATE_WINDOW_SECONDS)
+
+
+def _wait_for_pacer() -> None:
+    wait = _PACER.reserve()
+    if not wait:
+        return
+    logger.info("Pacing scans: next request in %.0fs", wait)
+    _enter_stage("waiting to stay under the scan API's rate limit")
+    while wait:
+        time.sleep(min(wait, 1.0))
+        _raise_if_abandoned()
+        wait = _PACER.reserve()
 
 
 def _retry_delay(response: httpx.Response, retries_so_far: int) -> float:
@@ -93,14 +161,19 @@ def _retry_delay(response: httpx.Response, retries_so_far: int) -> float:
         delay = math.nan
     if math.isnan(delay):
         delay = _BACKOFF_BASE_SECONDS * (2**retries_so_far)
-    return min(max(delay, 0.0), _MAX_BACKOFF_SECONDS)
+    return max(delay, 0.0)
+
+
+def _raise_if_abandoned() -> None:
+    stage = current_stage.get()
+    if stage is not None and stage.abandoned:
+        raise TimeoutError("Scan abandoned by the caller; not retrying.")
 
 
 def _enter_stage(name: str) -> None:
+    _raise_if_abandoned()
     stage = current_stage.get()
     if stage is not None:
-        if stage.abandoned:
-            raise TimeoutError("Scan abandoned by the caller; not retrying.")
         stage.set(name)
 
 
@@ -112,7 +185,11 @@ class ScanAPIError(RuntimeError):
         self.status_code = status_code
 
 
-def _scan_error(response: httpx.Response, url: str) -> ScanAPIError:
+class ScanAPIBusyError(ScanAPIError):
+    """Rate limited (429) or timed out (status 0): further scans would fail too."""
+
+
+def _scan_error(response: httpx.Response, url: str, retries: int) -> ScanAPIError:
     status = response.status_code
     detail = error_detail(response)
     if status == 401:
@@ -120,14 +197,15 @@ def _scan_error(response: httpx.Response, url: str) -> ScanAPIError:
             f"Scan API {url} rejected the token after re-authenticating ({detail}). "
             "The tenant may live in another region; check APPSEC_API_URL."
         )
-    else:
-        wait = retry_after(response)
-        when = f"retry after {wait}s" if wait else "wait a minute before retrying"
-        message = (
-            f"Scan API {url} is rate limiting this client ({detail}) after "
-            f"{_MAX_TRANSIENT_RETRIES} retries; {when}."
-        )
-    return ScanAPIError(message, status)
+        return ScanAPIError(message, status)
+    wait = retry_after(response)
+    when = f"retry after {wait}s" if wait else "wait a minute before retrying"
+    tried = f" after {retries} retries" if retries else ""
+    return ScanAPIBusyError(
+        f"Scan API {url} is rate limiting this client ({detail}){tried}; {when}. "
+        f"Nothing was scanned. {CLI_FALLBACK}",
+        status,
+    )
 
 
 def call_appsec_api(code: str) -> str:
@@ -139,14 +217,16 @@ def call_appsec_api(code: str) -> str:
     or device login) rather than fail the scan. A second 401 propagates.
 
     HTTP 429/502/503/504 are retried up to ``_MAX_TRANSIENT_RETRIES`` times with
-    backoff, and concurrent calls are capped by ``_SCAN_SLOTS``. A final 401 or
-    429 raises ``ScanAPIError`` carrying the server's detail and trace id.
+    backoff and timeouts ``_MAX_TIMEOUT_RETRIES`` times; concurrent calls are
+    capped by ``_SCAN_SLOTS`` and paced by ``_PACER``. A final 401, 429 or
+    timeout raises ``ScanAPIError``, with the server's detail and trace id if any.
     """
     require_https(current_target().url)
 
     refresh_proxy()
     reauthed = False
     transient_retries = 0
+    timeout_retries = 0
     attempt = 0
     while True:
         attempt += 1
@@ -160,16 +240,31 @@ def call_appsec_api(code: str) -> str:
         require_https(url)
 
         _enter_stage("waiting for a free scan slot")
-        with _SCAN_SLOTS:
-            _enter_stage(f"waiting for the scan API to respond ({len(code)} chars)")
-            logger.info("POST %s (%d chars, attempt %d)", url, len(code), attempt)
-            t_post = time.monotonic()
-            response = httpx.post(
-                url,
-                json={"code": code, "mode": SCAN_MODE},
-                headers={"Authorization": auth_header, "User-Agent": user_agent()},
-                timeout=httpx.Timeout(_SCAN_READ_TIMEOUT, connect=_CONNECT_TIMEOUT),
-            )
+        try:
+            with _SCAN_SLOTS:
+                _wait_for_pacer()
+                try:
+                    _enter_stage(f"waiting for the scan API to respond ({len(code)} chars)")
+                    logger.info("POST %s (%d chars, attempt %d)", url, len(code), attempt)
+                    t_post = time.monotonic()
+                    response = httpx.post(
+                        url,
+                        json={"code": code, "mode": SCAN_MODE},
+                        headers={"Authorization": auth_header, "User-Agent": user_agent()},
+                        timeout=httpx.Timeout(_SCAN_READ_TIMEOUT, connect=_CONNECT_TIMEOUT),
+                    )
+                finally:
+                    _PACER.release()
+        except httpx.TimeoutException as e:
+            logger.warning("Scan request timed out (%s, attempt %d)", type(e).__name__, attempt)
+            if timeout_retries < _MAX_TIMEOUT_RETRIES:
+                timeout_retries += 1
+                continue
+            raise ScanAPIBusyError(
+                f"Scan API {url} timed out ({type(e).__name__}) after {timeout_retries} "
+                f"retry. Nothing was scanned. {CLI_FALLBACK}",
+                0,
+            ) from e
         logger.info(
             "Scan API responded HTTP %d in %.2fs", response.status_code, time.monotonic() - t_post
         )
@@ -180,8 +275,12 @@ def call_appsec_api(code: str) -> str:
             logger.info("Scan API returned 401; re-authenticating and retrying once.")
             invalidate_auth(auth_header)
             continue
-        if response.status_code in _RETRY_STATUSES and transient_retries < _MAX_TRANSIENT_RETRIES:
-            delay = _retry_delay(response, transient_retries)
+        delay = _retry_delay(response, transient_retries)
+        if (
+            response.status_code in _RETRY_STATUSES
+            and transient_retries < _MAX_TRANSIENT_RETRIES
+            and delay <= _MAX_RETRY_AFTER_SECONDS
+        ):
             transient_retries += 1
             logger.warning(
                 "Scan API returned HTTP %d; retrying in %.0fs (%d/%d)",
@@ -194,24 +293,41 @@ def call_appsec_api(code: str) -> str:
             time.sleep(delay)
             continue
         if response.status_code in (401, 429):
-            raise _scan_error(response, url)
+            raise _scan_error(response, url, transient_retries)
+        if response.status_code >= 400:
+            raise ScanAPIError(
+                f"Scan API {url} failed ({error_detail(response)}). "
+                "Do not treat the code as clean.",
+                response.status_code,
+            )
         response.raise_for_status()
         return response.json()["raw_response"]
 
 
-def parse_findings(raw: str) -> list[dict]:
-    """Extract the JSON findings array from the LLM response."""
-    match = re.search(r"```json([\s\S]*?)```", raw, re.MULTILINE)
-    if not match:
-        logger.warning("No JSON block found in LLM response")
-        return []
+class IncompleteReplyError(RuntimeError):
+    """The scanner's reply has no complete findings array, so the result is unknown."""
 
+
+def parse_findings(raw: str) -> list[dict]:
+    """Extract the JSON findings array from the LLM response.
+
+    Raises ``IncompleteReplyError`` when there is no complete array (a reply cut
+    at the model's output limit, or not in the expected format): an empty list
+    would report the code as clean.
+    """
+    _, fence, after_fence = raw.partition("```json")
+    payload = (after_fence if fence else raw).lstrip()
     try:
-        findings = json.loads(match.group(1))
-    except json.JSONDecodeError as exc:
-        snippet = match.group(1)[:200]
-        logger.warning("Failed to parse JSON: %s\nContent: %s", exc, snippet)
-        return []
+        findings, _ = json.JSONDecoder().raw_decode(payload)
+        if not isinstance(findings, list):
+            raise ValueError("not a JSON array")
+    except ValueError as exc:
+        logger.warning("Incomplete or unreadable LLM response (%d chars): %s", len(raw), exc)
+        raise IncompleteReplyError(
+            "Scan incomplete: the scanner's reply was cut off or unreadable, so this code "
+            "was NOT fully scanned. Do not treat it as clean. Retry, or scan a smaller "
+            "piece of code."
+        ) from exc
 
     # Filter out findings with invalid CWEs (same as production pipeline)
     return [f for f in findings if f.get("cwe") and f.get("cwe") != 0]
@@ -225,8 +341,12 @@ def format_findings(
     changed_files: list[str] | None = None,
     suppression_summary: dict | None = None,
     out_of_scope_count: int = 0,
+    partial: bool = False,
 ) -> str:
     """Format findings as compact plain text optimized for LLM consumption.
+
+    ``partial`` marks a scan that covered only part of the input, which must
+    never read as clean.
 
     No markdown decoration, emojis, or formatting — just the data Claude
     needs to understand and act on the results. Minimizes token usage.
@@ -236,6 +356,8 @@ def format_findings(
     header_suffix = ""
     if changed_files is not None:
         header_suffix = f" ({len(changed_files)} file(s))"
+    if partial:
+        header_suffix += " [PARTIAL SCAN]"
 
     out_of_scope_suffix = (
         f" ({out_of_scope_count} outside diff scope)" if out_of_scope_count else ""
@@ -244,6 +366,8 @@ def format_findings(
     if not findings and not suppressed_count:
         if out_of_scope_count:
             return f"SCAN {filename}{header_suffix}: 0 finding(s){out_of_scope_suffix}"
+        if partial:
+            return f"SCAN {filename}{header_suffix}: no findings in the scanned part."
         return f"SCAN {filename}{header_suffix}: clean, no findings."
     if not findings and suppressed_count:
         by_inline = (suppression_summary or {}).get("by_inline", 0)

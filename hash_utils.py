@@ -11,6 +11,9 @@ import subprocess
 
 logger = logging.getLogger("appsec-mcp")
 
+# Windows: resolve `git` from PATH only, here and in every module that imports this one.
+os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
+
 _MAX_DIFF_BYTES = 50 * 1024 * 1024  # 50 MB — safety limit for hashing
 _plugin_dir = os.path.dirname(os.path.abspath(__file__))
 

@@ -12,6 +12,9 @@ the main repo), so without it the scan and its `.scan-pass` land in the wrong
 git dir and the commit gate never sees them. If HIGH/CRITICAL findings exist, fix them or
 ask the user for approval before proceeding.
 
+Never report an "incomplete" or `[PARTIAL SCAN]` result as clean, and ask the user
+before running `armis-cli scan repo` as a fallback.
+
 To suppress a reviewed false positive, add an `armis:ignore` comment on the
 finding's line (optionally `armis:ignore cwe:798`) or list it in `.armisignore`
 at the repo root. Suppressed CRITICAL still requires approval. See AGENTS.md for

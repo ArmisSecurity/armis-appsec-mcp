@@ -482,6 +482,13 @@ class TestShippingRulesMatchScanDiff:
         assert "scan clean" not in stderr
         assert not scan_pass_path(tmp_path).exists()
 
+    def test_cut_reply_writes_no_pass(self, tmp_path):
+        _init_git_repo(tmp_path)
+        _, stderr, _ = _run_scan_staged(tmp_path, mock_response='```json\n[{"cwe": 89, "sev')
+        assert "Scan incomplete" in stderr
+        assert "scan clean" not in stderr
+        assert not scan_pass_path(tmp_path).exists()
+
     def test_high_finding_removes_existing_pass(self, tmp_path):
         _init_git_repo(tmp_path)
         sp = scan_pass_path(tmp_path)

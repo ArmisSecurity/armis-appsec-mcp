@@ -21,7 +21,7 @@ class TestScanFiles:
     def test_rejects_empty_and_too_many(self):
         with pytest.raises(server.ToolError, match="at least one"):
             self._run([])
-        with pytest.raises(server.ToolError, match="Too many"):
+        with pytest.raises(server.ToolError, match="Too many.*armis-cli scan repo"):
             self._run([f"/tmp/f{i}.py" for i in range(server._MAX_SCAN_FILES + 1)])
 
     def test_one_failure_does_not_stop_the_rest(self, tmp_path):
@@ -33,6 +33,18 @@ class TestScanFiles:
         assert "nope.py: ERROR" in out
         assert "a.py" in out
         assert out.count("\n\n") >= 1
+
+    def test_rate_limit_skips_remaining_files(self, tmp_path):
+        files = [tmp_path / n for n in ("a.py", "b.py", "c.py")]
+        for f in files:
+            f.write_text("x = 1\n")
+        error = server.ScanAPIBusyError("rate limiting this client", 429)
+        with patch.object(server, "call_appsec_api", side_effect=error) as api:
+            out = self._run([str(f) for f in files])
+        assert api.call_count == 1
+        assert "a.py: ERROR rate limiting" in out
+        assert "b.py: SKIPPED" in out and "c.py: SKIPPED" in out
+        assert "clean" not in out
 
     def test_timeout_skips_remaining_files(self, tmp_path, monkeypatch):
         monkeypatch.setenv("APPSEC_SCAN_TIMEOUT", "0.2")

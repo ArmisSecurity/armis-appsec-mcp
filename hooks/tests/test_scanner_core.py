@@ -14,6 +14,7 @@ if _plugin_dir not in sys.path:
     sys.path.insert(0, _plugin_dir)
 
 from scanner_core import (
+    IncompleteReplyError,
     build_diff_line_map,
     changed_lines_for_file,
     format_findings,
@@ -44,14 +45,31 @@ class TestParseFindings:
         assert len(result) == 2
 
     def test_no_json_block(self):
-        raw = "No vulnerabilities found in this code."
-        result = parse_findings(raw)
-        assert result == []
+        with pytest.raises(IncompleteReplyError, match="NOT fully scanned"):
+            parse_findings("No vulnerabilities found in this code.")
 
-    def test_malformed_json(self):
-        raw = "```json\n{broken json\n```"
-        result = parse_findings(raw)
-        assert result == []
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "",
+            "```json\n",
+            "```json\n[",
+            '```json\n[{"cwe": 89, "severity": "CRITICAL", "line": 3},\n{"severity": "HI',
+            '```json\n[{"cwe": 89, "severity": "CRITICAL", "line": 3}',
+            "```json\n{broken json\n```",
+            '```json\n{"cwe": 89}\n```',
+        ],
+    )
+    def test_cut_or_malformed_reply_is_not_clean(self, raw):
+        with pytest.raises(IncompleteReplyError):
+            parse_findings(raw)
+
+    def test_backticks_inside_an_explanation(self):
+        raw = '```json\n[{"cwe": 89, "line": 1, "explanation": "use ```sh``` here"}]\n```'
+        assert [f["cwe"] for f in parse_findings(raw)] == [89]
+
+    def test_complete_array_without_a_fence(self):
+        assert parse_findings("[]") == []
 
     def test_empty_findings_list(self):
         raw = "```json\n[]\n```"
@@ -91,6 +109,11 @@ class TestFormatFindings:
     def test_no_findings(self):
         result = format_findings([], "app.py")
         assert result == "SCAN app.py: clean, no findings."
+
+    def test_partial_scan_never_reads_as_clean(self):
+        result = format_findings([], "app.py", partial=True)
+        assert "PARTIAL SCAN" in result
+        assert "clean" not in result
 
     def test_single_finding(self):
         findings = [{"cwe": 89, "severity": "HIGH", "line": 10, "explanation": "SQL injection"}]
@@ -644,7 +667,7 @@ class TestCallAppsecApiTransientRetry:
         ):
             try:
                 result = scanner_core.call_appsec_api("code")
-            except (httpx.HTTPStatusError, scanner_core.ScanAPIError):
+            except scanner_core.ScanAPIError:
                 result = None
         return result, mock_post, mock_sleep
 
@@ -654,14 +677,48 @@ class TestCallAppsecApiTransientRetry:
         assert post.call_count == 3
         assert [c.args[0] for c in sleep.call_args_list] == [2.0, 4.0]
 
-    def test_retry_after_header_is_honored_and_capped(self):
-        _, _, sleep = self._call([self._resp(429, "5"), self._resp(429, "999"), self._resp(200)])
-        assert [c.args[0] for c in sleep.call_args_list] == [5.0, 20.0]
+    def test_retry_after_header_is_honored(self):
+        _, _, sleep = self._call([self._resp(429, "5"), self._resp(429, "60"), self._resp(200)])
+        assert [c.args[0] for c in sleep.call_args_list] == [5.0, 60.0]
+
+    def test_retry_after_past_the_rate_window_fails_at_once(self):
+        result, post, sleep = self._call([self._resp(429, "300")])
+        assert result is None
+        assert post.call_count == 1
+        sleep.assert_not_called()
+
+    @pytest.mark.parametrize("error", [httpx.ReadTimeout("slow"), httpx.ConnectTimeout("slow")])
+    def test_timeout_is_retried_once_then_suggests_the_cli(self, error):
+        import scanner_core
+
+        with (
+            patch("scanner_core.get_auth_header", return_value="Bearer t"),
+            patch("scanner_core.httpx.post", side_effect=error) as post,
+            pytest.raises(scanner_core.ScanAPIBusyError, match="timed out.*armis-cli scan repo"),
+        ):
+            scanner_core.call_appsec_api("code")
+        assert post.call_count == 2
+
+    def test_timeout_then_success(self):
+        result, post, _ = self._call([httpx.ReadTimeout("slow"), self._resp(200)])
+        assert result == "ok"
+        assert post.call_count == 2
 
     def test_gives_up_after_max_retries(self):
         result, post, _ = self._call([self._resp(429)] * 4)
         assert result is None  # ScanAPIError propagated
         assert post.call_count == 4  # first try + 3 retries
+
+    def test_429_error_suggests_the_cli(self):
+        import scanner_core
+
+        with (
+            patch("scanner_core.get_auth_header", return_value="Bearer t"),
+            patch("scanner_core.httpx.post", return_value=self._resp(429)),
+            patch("scanner_core.time.sleep"),
+            pytest.raises(scanner_core.ScanAPIBusyError, match="3 retries.*armis-cli scan repo"),
+        ):
+            scanner_core.call_appsec_api("code")
 
     def test_nan_retry_after_falls_back_to_backoff(self):
         _, _, sleep = self._call([self._resp(429, "nan"), self._resp(200)])
@@ -694,15 +751,26 @@ class TestCallAppsecApiTransientRetry:
         assert post.call_count == 1
         sleep.assert_not_called()
 
-    def test_server_error_still_raises_http_status_error(self):
+    def test_server_error_raises_scan_api_error(self):
         import scanner_core
 
         with (
             patch("scanner_core.get_auth_header", return_value="Bearer t"),
             patch("scanner_core.httpx.post", return_value=self._resp(500)),
         ):
-            with pytest.raises(httpx.HTTPStatusError):
+            with pytest.raises(scanner_core.ScanAPIError, match="HTTP 500"):
                 scanner_core.call_appsec_api("code")
+
+    def test_server_error_shows_the_api_explanation(self):
+        import scanner_core
+
+        reply = httpx.Response(500, json={"detail": "Scan incomplete: the reply was cut off."})
+        with (
+            patch("scanner_core.get_auth_header", return_value="Bearer t"),
+            patch("scanner_core.httpx.post", return_value=reply),
+            pytest.raises(scanner_core.ScanAPIError, match="Scan incomplete.*Do not treat"),
+        ):
+            scanner_core.call_appsec_api("x")
 
     def test_scan_slots_cap_concurrency(self):
         import threading
@@ -747,3 +815,95 @@ def test_max_concurrent_scans_is_clamped(monkeypatch, raw, expected):
     from scanner_core import _max_concurrent_scans
 
     assert _max_concurrent_scans() == expected
+
+
+class TestRequestPacing:
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        """A fake clock that only ``sleep`` moves."""
+        import scanner_core
+
+        now = [1000.0]
+        monkeypatch.setattr(scanner_core.time, "monotonic", lambda: now[0])
+        monkeypatch.setattr(scanner_core.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+        return now
+
+    def _scan(self, clock, count, responses=None, latency=lambda n: 0.0):
+        """Run ``count`` scans; returns when each request reached the API."""
+        import scanner_core
+
+        sent = []
+        replies = iter(responses or [])
+
+        def post(*_a, **_k):
+            clock[0] += latency(len(sent))
+            sent.append(clock[0])
+            status, headers = next(replies, (200, {}))
+            r = MagicMock(status_code=status, headers=headers)
+            r.json.return_value = {"raw_response": "ok"}
+            return r
+
+        with (
+            patch("scanner_core.get_auth_header", return_value="Bearer t"),
+            patch("scanner_core.httpx.post", side_effect=post),
+        ):
+            for _ in range(count):
+                scanner_core.call_appsec_api("code")
+        return sent
+
+    @staticmethod
+    def _busiest_minute(sent):
+        return max(sum(1 for t in sent if start <= t < start + 60) for start in sent)
+
+    def test_a_burst_stays_under_30_per_minute(self, clock):
+        sent = self._scan(clock, 90)
+        assert len(sent) == 90
+        assert self._busiest_minute(sent) == 29
+
+    def test_a_slow_first_request_does_not_let_a_later_one_into_its_minute(self, clock):
+        sent = self._scan(clock, 60, latency=lambda n: 5.0 if n == 0 else 0.0)
+        assert self._busiest_minute(sent) == 29
+
+    def test_a_failed_request_gives_its_place_back(self, clock):
+        import scanner_core
+
+        with (
+            patch("scanner_core.get_auth_header", return_value="Bearer t"),
+            patch("scanner_core.httpx.post", side_effect=httpx.ConnectError("down")),
+        ):
+            for _ in range(40):
+                with pytest.raises(httpx.ConnectError):
+                    scanner_core.call_appsec_api("code")
+        assert scanner_core._PACER._in_flight == 0
+
+    def test_requests_under_the_limit_are_not_delayed(self, clock):
+        sent = self._scan(clock, 29)
+        assert sent[-1] == sent[0]
+
+    def test_retries_count_towards_the_limit(self, clock):
+        flaky = [(429, {"Retry-After": "1"}), (503, {}), (200, {})] * 5
+        sent = self._scan(clock, 40, responses=flaky)
+        assert self._busiest_minute(sent) == 29
+
+    def test_waiting_scan_stops_when_abandoned(self, clock):
+        import scanner_core
+
+        self._scan(clock, 29)
+        stage = scanner_core.ScanStage()
+        stage.abandoned = False
+        token = scanner_core.current_stage.set(stage)
+
+        def abandon(_seconds):
+            stage.abandoned = True
+
+        try:
+            with (
+                patch("scanner_core.time.sleep", side_effect=abandon),
+                patch("scanner_core.get_auth_header", return_value="Bearer t"),
+                patch("scanner_core.httpx.post") as post,
+                pytest.raises(TimeoutError),
+            ):
+                scanner_core.call_appsec_api("code")
+        finally:
+            scanner_core.current_stage.reset(token)
+        post.assert_not_called()
